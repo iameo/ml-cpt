@@ -20,7 +20,7 @@ import datetime
 
 from funcs import (get_content, reduce_mem_usage, date_catcher, date_parser_v1, check_relationship, remove_features,\
      remove_mono_unique, download_csv, model_parameter, build_model, initialize_model, download_csv, feature_scaling,\
-         balance_out)
+         balance_out, BALANCE_OPTS, lower_text, parse_date_column, fill_missing)
 
 from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns
 
@@ -92,19 +92,26 @@ def main():
             test["marker"] = "test"
             df = pd.concat([train, test], axis=0)
             df, mem_reduced = reduce_mem_usage(df)
-            st.write("MEMORY SAVED: ", mem_reduced,"MB")
+            st.write("MEMORY SAVED: ", mem_reduced, "%")
             df = df.loc[:, ~df.columns.duplicated()].drop_duplicates()
             keep_cols = df.columns
             datetime_ = st.multiselect('SELECT FEATURES OF TYPE DATE: ', df.columns.tolist(), date_catcher(df))
             if datetime_:
-                datetime_ = list(datetime_)
+                parsed_cols = []
                 for col_ in datetime_:
-                    try:
-                        df[col_] = pd.to_datetime(df[col_], infer_datetime_format=True, format="%y%m%d")
-                    except Exception as e:
-                        st.write("EXCEPTION (can be ignored): ", str(e))
-                    # else:
-                st.write("DATETIME COLUMNS PARSED SUCCESSFULLY.")
+                    parsed, kind = parse_date_column(df[col_])
+                    if kind == "ambiguous":
+                        order = st.selectbox(f"{col_}: WHICH COMES FIRST, DAY OR MONTH?", ["DAY", "MONTH"])
+                        parsed, _ = parse_date_column(df[col_], day_first=order == "DAY")
+                    df[col_] = parsed
+                    if kind is None:
+                        st.warning(f"{col_} DOES NOT LOOK LIKE A DATE. KEEPING IT AS IT IS.")
+                    elif kind == "year":
+                        st.write(f"{col_} HOLDS ONLY YEARS. KEEPING IT AS A NUMBER.")
+                    else:
+                        parsed_cols.append(col_)
+                        st.write(f"{col_} PARSED AS A DATE.")
+                datetime_ = parsed_cols
             else:
                 st.write("NO DATE COLUMN FOUND.")
 
@@ -147,7 +154,7 @@ def main():
                 with st.spinner("INITIALIZING DATE FEATURE ENGINEERING VIA SANGO SHRINE...."):
                     date_parser_v1(df, datetime_)
             
-            df = df.apply(lambda col: col.str.lower() if (col.dtype == 'object') else col)
+            df = df.apply(lambda col: lower_text(col) if (col.dtype == 'object') else col)
 
             st.dataframe(df)
 
@@ -192,7 +199,7 @@ df.select_dtypes(include=['object'])
              ''', language='python')
 
             st.dataframe(missing_df.T)
-            if missing_df["missing (%)"].any(): #check for nans (True if any) 
+            if pre_miss_df.isnull().any().any(): #check for nans (True if any)
                 keep = st.slider("KEEP COLUMNS WITH MISSING DATA (%)", 0, 100, 50, 10)
             
                 keep_cols = missing_df[missing_df["missing (%)"] <= int(keep)].index
@@ -201,21 +208,7 @@ df.select_dtypes(include=['object'])
               
                 handle_nan = st.selectbox(label="HANDLE NANs", options=["MODE","MEDIAN", "MEAN"])
                 """Read on SimpleImputer"""
-                if handle_nan == "MODE":
-                    full_train = train_data[keep_cols].fillna(train_data[keep_cols].mode().iloc[0])
-                    full_test = test_data[keep_cols].fillna(test_data[keep_cols].mode().iloc[0])
-
-                elif handle_nan == "MEDIAN":
-                    full_train = train_data[keep_cols].fillna(train_data[keep_cols].median().iloc[0])
-                    full_test = test_data[keep_cols].fillna(test_data[keep_cols].median().iloc[0])
-     
-                elif handle_nan == "MEAN":
-                    full_train = train_data[keep_cols].fillna(train_data[keep_cols].mean().iloc[0])
-                    full_test = test_data[keep_cols].fillna(test_data[keep_cols].mean().iloc[0])
-               
-                else:
-                    st.write("NO SELECTED WAY TO HANDLE NAN") #precaution
-
+                full_train, full_test = fill_missing(train_data[keep_cols], test_data[keep_cols], handle_nan)
 
                 st.write("MISSING DATA PADDED")
             else:
@@ -281,18 +274,19 @@ df.select_dtypes(include=['object'])
             #test_id = new_df[new_df["marker"] == "test"][id_] #store ID for test dataframe
 
             #remove monotonic or unique features
-            with st.spinner('Removing Monotonic or Unique features.....'):
-                new_df = remove_mono_unique(dataframe=new_df, cols=new_df.columns)
+            with st.spinner('Removing constant or ID-like features.....'):
+                #the ID was stored above, and must not be learned from
+                new_df = new_df.drop(columns=[col for col in id_ if col in new_df.columns and col != target_col[0]])
+                new_df, dropped = remove_mono_unique(new_df, keep=[target_col[0], "marker"])
             st.dataframe(new_df.head(50))
             st.write(new_df.shape)
-            st.write("MONOTONIC AND UNIQUE FEATURES REMOVED")
+            st.write("CONSTANT AND ID-LIKE FEATURES REMOVED: ", ", ".join(dropped) or "NONE")
 
 
             NOT_DUMMY = [target_col[0], "target", "marker", "claim", "prediction", "response"] #features we do not need the dummy for
 
             with st.spinner('Getting dummies....'):
                 exclude_cols = [col for col in new_df.columns if col not in NOT_DUMMY]
-                exclude_cols = list(set(exclude_cols).intersection(list(new_df.columns)))
                 dum_df = pd.get_dummies(new_df[exclude_cols], drop_first=True)
 
             dum_df["marker"] = new_df["marker"].copy()
@@ -335,7 +329,6 @@ df.select_dtypes(include=['object'])
                 st.warning('less than two classes observed. Halting.....')
                 st.stop()
             
-            BALANCE_OPTS = ["DEFAULT","SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"]
             balance_type = st.selectbox("DOWNSAMPLE/UPSAMPLE YOUR DATA: ", BALANCE_OPTS)
             if unique_class == 2: #binary classification
                 classones = int((dum_train_y[dum_train_y["target"] == 1].count()/dum_train_y.shape[0])*100)
@@ -343,20 +336,14 @@ df.select_dtypes(include=['object'])
                 if classones >= 70 or classzeroes >= 70:
                     st.warning("IMBALANCED TRAINING SET DETECTED!")
                     st.write("CLASS 1(",classones,"%) to CLASS 0(",classzeroes,"%)")
-                    with st.spinner(''):
-                        try:
-                            _train, _target = balance_out(balance_type, train_scaled, dum_train_y, seed, BALANCE_OPTS)
-                        except Exception as e:
-                            st.warning(str(e))
                     if balance_type != "DEFAULT":
+                        #for download only: the model balances its own training rows, after the split
+                        balanced, _ = balance_out(balance_type, train_scaled, dum_train_y["target"], seed)
                         st.subheader("Train Data (BALANCED)")
                         
-                        st.dataframe(_train.head(50))
-                        st.write(_train.shape)
-                        st.markdown(download_csv(_train, "cpt_train_balanced.csv", info="DOWNLOAD BALANCED TRAIN FILE"), unsafe_allow_html=True)
-            
-                else:
-                    _train, _target = train_scaled.copy(), dum_train_y.copy()
+                        st.dataframe(balanced.head(50))
+                        st.write(balanced.shape)
+                        st.markdown(download_csv(balanced, "cpt_train_balanced.csv", info="DOWNLOAD BALANCED TRAIN FILE"), unsafe_allow_html=True)
             else: #unique_class > 2:
                 st.write(f"{unique_class} Classes Observed....")
  
@@ -372,8 +359,8 @@ df.select_dtypes(include=['object'])
             model_ = build_model(model, params, seed)
 
 
-            _, val_, test_, test_resp = initialize_model(model=model_, Xtrain_file=_train, ytrain_file=_target["target"], \
-                                                        test_file=test_scaled, test_dataframe=test_id, target_var_=target_col[0], seed=seed)
+            _, val_, test_, test_resp = initialize_model(model=model_, Xtrain_file=train_scaled, ytrain_file=dum_train_y["target"], \
+                                                        test_file=test_scaled, test_dataframe=test_id, target_var_=target_col[0], seed=seed, balance_type=balance_type)
 
             if test_resp is not None:
                 # st.write("Train Accuracy (on train data: ", sklearn.metrics.accuracy_score(train_[0], train_[1]))

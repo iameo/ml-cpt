@@ -18,7 +18,8 @@ from sklearn.decomposition import PCA
 
 
 #
-import imblearn
+from imblearn.over_sampling import SMOTE, RandomOverSampler
+from imblearn.under_sampling import RandomUnderSampler
 
 import sklearn
 import sys
@@ -28,76 +29,117 @@ import base64
 import urllib
  
 
-#borrowed from kaggle(@arjanso)
-@st.cache(suppress_st_warning=True)
+#adapted from kaggle(@arjanso)
 def reduce_mem_usage(props):
-    start_mem_usg = props.memory_usage().sum() / 1024**2 
-    NAlist = []
+    """Shrink numeric columns to the smallest type that holds them.
+
+    Missing values are left missing, so the missing data step can see them.
+    Returns the smaller dataframe and the percentage of memory saved.
+    """
+    props = props.copy()
+    start_mem_usg = props.memory_usage().sum()
     for col in props.columns:
-        if props[col].dtype != object:  # Exclude strings
+        if not pd.api.types.is_numeric_dtype(props[col]) or pd.api.types.is_bool_dtype(props[col]):
+            continue
 
-            # make variables for Int, max and min
-            IsInt = False
-            mx = props[col].max()
-            mn = props[col].min()
-            
-            # Integer does not support NA, therefore, NA needs to be filled
-            if not np.isfinite(props[col]).all(): 
-                NAlist.append(col)
-                props[col].fillna(mn-1,inplace=True)  
-                   
-            # test if column can be converted to an integer
-            asint = props[col].fillna(0).astype(np.int64)
-            result = (props[col] - asint)
-            result = result.sum()
-            if result > -0.01 and result < 0.01:
-                IsInt = True
+        values = props[col].replace([np.inf, -np.inf], np.nan)
+        present = values.dropna()
+        if present.empty:
+            continue
+        mn, mx = present.min(), present.max()
 
-            
-            # Make Integer/unsigned Integer datatypes
-            if IsInt:
-                if mn >= 0:
-                    if mx < 255:
-                        props[col] = props[col].astype(np.uint8)
-                    elif mx < 65535:
-                        props[col] = props[col].astype(np.uint16)
-                    elif mx < 4294967295:
-                        props[col] = props[col].astype(np.uint32)
-                    else:
-                        props[col] = props[col].astype(np.uint64)
-                else:
-                    if mn > np.iinfo(np.int8).min and mx < np.iinfo(np.int8).max:
-                        props[col] = props[col].astype(np.int8)
-                    elif mn > np.iinfo(np.int16).min and mx < np.iinfo(np.int16).max:
-                        props[col] = props[col].astype(np.int16)
-                    elif mn > np.iinfo(np.int32).min and mx < np.iinfo(np.int32).max:
-                        props[col] = props[col].astype(np.int32)
-                    elif mn > np.iinfo(np.int64).min and mx < np.iinfo(np.int64).max:
-                        props[col] = props[col].astype(np.int64)    
-            
-            # Make float datatypes 32 bit
-            else:
-                props[col] = props[col].astype(np.float32)
-    mem_usg = props.memory_usage().sum() / 1024**2 
-    mem_reduced = np.round(100*mem_usg/start_mem_usg, 2)
-    return props, mem_reduced
+        if len(present) == len(values) and (present == present.round()).all():
+            int_types = [np.uint8, np.uint16, np.uint32, np.uint64] if mn >= 0 else [np.int8, np.int16, np.int32, np.int64]
+            for int_type in int_types:
+                if mn >= np.iinfo(int_type).min and mx <= np.iinfo(int_type).max:
+                    props[col] = values.astype(int_type)
+                    break
+        elif max(abs(mn), abs(mx)) < 2**24: #float32 keeps about 7 digits
+            props[col] = values.astype(np.float32)
+        else:
+            props[col] = values
+    mem_saved = np.round(100 * (1 - props.memory_usage().sum() / start_mem_usg), 2)
+    return props, mem_saved
 
 
+#lower text, and leave missing values missing
+def lower_text(series):
+    def lower(value):
+        if pd.isnull(value):
+            return np.nan
+        if isinstance(value, float) and value.is_integer():
+            value = int(value) #a code read as 1053.0 in one file and "1053" in the other
+        return str(value).lower()
+    return series.map(lower)
 
-#parse datetime columns
+
+DAY_FIRST = ["%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y"]
+MONTH_FIRST = ["%m/%d/%Y", "%m-%d-%Y", "%m.%d.%Y", "%m/%d/%y", "%m-%d-%y"]
+TIMES = ["", " %H:%M", " %H:%M:%S"]
+
+
+def best_date_format(text, formats):
+    """Parse text with every format, and return the result that parses most values."""
+    best = None
+    for fmt in formats:
+        for time in TIMES:
+            parsed = pd.to_datetime(text, format=fmt + time, errors="coerce")
+            if best is None or parsed.notnull().sum() > best.notnull().sum():
+                best = parsed
+    return best
+
+
+def parse_date_column(series, day_first=True):
+    """Read one date column, using a single day/month order for the whole column.
+
+    Returns (values, kind). kind is "year" for plain years (values are numbers), "date" for
+    dates, "ambiguous" for dates that read equally well day first or month first (day_first
+    then decides), and None if the column does not look like dates (values are unchanged).
+    """
+    present = series.dropna()
+    if present.empty:
+        return series, None
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series, "date"
+
+    numbers_ = pd.to_numeric(present, errors="coerce")
+    if numbers_.notnull().mean() > 0.5:
+        numbers_ = pd.to_numeric(series, errors="coerce")
+        if numbers_.dropna().between(1000, 2200).all():
+            return numbers_, "year"
+        if numbers_.dropna().between(10000101, 22001231).all():
+            text = numbers_.map(lambda v: "" if pd.isnull(v) else str(int(v)))
+            parsed = pd.to_datetime(text, format="%Y%m%d", errors="coerce")
+            if parsed.notnull().sum() > len(present) / 2:
+                return parsed, "date"
+        return series, None
+
+    text = series.where(series.isnull(), series.astype(str).str.strip())
+    if not text.dropna().str.match(r"\d{4}\D").all(): #a leading year leaves no doubt about the order
+        day = best_date_format(text, DAY_FIRST)
+        month = best_date_format(text, MONTH_FIRST)
+        days, months = day.notnull().sum(), month.notnull().sum()
+        if max(days, months) > len(present) / 2:
+            if days == months:
+                return (day if day_first else month), ("date" if day.equals(month) else "ambiguous")
+            return (day if days > months else month), "date"
+
+    parsed = pd.to_datetime(text, errors="coerce", utc=True)
+    if parsed.notnull().sum() > len(present) / 2:
+        return parsed.dt.tz_localize(None), "date"
+    return series, None
+
+
+#split parsed datetime columns into features
 def date_parser_v1(df, date_cols):
     for feat in date_cols:
-        try:
-            df[feat +'_year'] = df[feat].dt.year
-            df[feat +'_day'] = df[feat].dt.day
-            df[feat +'_month'] = df[feat].dt.month
-            df[feat +'_hr'] = df[feat].dt.hour
-            df[feat +'_min'] = df[feat].dt.minute
-            df[feat +'_secs'] = df[feat].dt.second
-        except Exception as e:
-            st.write("DATE EXCEPTION: ", str(e))
-        else:   
-            df.drop(columns=feat, axis=1, inplace=True)
+        df[feat +'_year'] = df[feat].dt.year
+        df[feat +'_day'] = df[feat].dt.day
+        df[feat +'_month'] = df[feat].dt.month
+        df[feat +'_hr'] = df[feat].dt.hour
+        df[feat +'_min'] = df[feat].dt.minute
+        df[feat +'_secs'] = df[feat].dt.second
+        df.drop(columns=feat, inplace=True)
 
 
 #catch columns with 'date' in its name; one of the few methods\
@@ -145,16 +187,41 @@ def remove_features(dataframe, cols):
 
 
 
-#remove features that are unique or monotonic
-@st.cache(suppress_st_warning=True)
-def remove_mono_unique(dataframe, cols):
-    cols = list(cols)
-    for col in cols:
-        if dataframe[col].is_unique or dataframe[col].is_monotonic:
-            dataframe = dataframe.drop(col, axis=1)
-        else:
+#fill missing data with values learned from the train rows only
+def fill_missing(train, test, how):
+    """MODE fills every column with its most common value. MEDIAN and MEAN do so for
+    text columns only, and fill each numeric column with its own median or mean."""
+    fill = {}
+    for col in train.columns:
+        present = train[col].dropna()
+        if present.empty:
             continue
-    return dataframe
+        if how != "MODE" and pd.api.types.is_numeric_dtype(present):
+            fill[col] = present.median() if how == "MEDIAN" else present.mean()
+        else:
+            fill[col] = present.mode().iloc[0]
+    return train.fillna(fill), test.fillna(fill)
+
+
+#remove features a model cannot learn from
+def remove_mono_unique(dataframe, keep=()):
+    """Drop constant columns, and columns that only number or name the rows.
+
+    A numeric column with no repeated values, such as an income, is a normal feature and
+    stays. Whole numbers go only if they are unique and in order, like a row number.
+    Returns the dataframe and the list of dropped columns.
+    """
+    dropped = []
+    for col in dataframe.columns:
+        if col in keep:
+            continue
+        values = dataframe[col]
+        constant = values.nunique(dropna=False) <= 1
+        text_id = values.dtype == object and values.is_unique
+        row_number = pd.api.types.is_integer_dtype(values) and values.is_unique and values.is_monotonic_increasing
+        if constant or text_id or row_number:
+            dropped.append(col)
+    return dataframe.drop(columns=dropped), dropped
 
 
 #feature scaling
@@ -222,9 +289,11 @@ def build_model(classifier, params, seed):
 
 
 @st.cache(suppress_st_warning=True)
-def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe, target_var_, seed):
+def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe, target_var_, seed, balance_type="DEFAULT"):
     X_train, X_test, y_train, y_test = train_test_split(Xtrain_file, ytrain_file, test_size=.4, random_state=seed)
-    X_test, X_val, y_test, y_val = train_test_split(X_test, y_test, test_size=.7, random_state=seed)
+    X_test, X_val, y_test, y_val = train_test_split(X_test, y_test, test_size=.75, random_state=seed)
+    #balance only the rows we train on; the held-out rows must stay real
+    X_train, y_train = balance_out(balance_type, X_train, y_train, seed)
     st.write("BUILDING MODEL WITH: ", model , model.get_params())
     st.write("TRAIN-VAL-TEST SPLIT: 60%:30%:10%")
     st.write(X_train.shape, X_val.shape, X_test.shape)
@@ -233,46 +302,39 @@ def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe,
     y_val_ = model.predict(X_val)
     y_test_ = model.predict(X_test)
     st.write("VALIDATION PARTITION REPORT")
-    accuracy_val = sklearn.metrics.classification_report(y_val_, y_val)
-    st.write(accuracy_val)
+    accuracy_val = sklearn.metrics.classification_report(y_val, y_val_)
+    st.text(accuracy_val)
     st.write("TEST PARTITION REPORT")
-    accuracy_test = sklearn.metrics.classification_report(y_test_, y_test)
-    st.write(accuracy_test)
+    accuracy_test = sklearn.metrics.classification_report(y_test, y_test_)
+    st.text(accuracy_test)
     train_ = 0 #fix
-    val_ = (y_val_, y_val)
-    test_ = (y_test_, y_test)
+    val_ = (y_val, y_val_)
+    test_ = (y_test, y_test_)
     test_dataframe[target_var_] =  model.predict(test_file)
 
     return train_, val_, test_, test_dataframe
 
 
 
-def balance_out(balance_type, train, target, seed, opts):
-    BALANCE_OPTS = opts
-    if balance_type == BALANCE_OPTS[1]:
-        smote = imblearn.over_sampling.SMOTE(random_state=seed, n_jobs=-1)
-        new_train, new_target = smote.fit_resample(train, target["target"])
-        new_train = pd.DataFrame(new_train, columns=train.columns)
-        new_target = pd.DataFrame(new_target, columns=["target"])
-        st.write(f"Upsampled using SMOTE. \nTrain set (class 1): ", new_target[new_target["target"] == 1].shape[0], "\nTrain set (class 0): ", new_target[new_target["target"] == 0].shape[0])
-        return new_train, new_target
-    elif balance_type == BALANCE_OPTS[2]:
-        randomover = imblearn.over_sampling.RandomOverSampler(random_state=seed)
-        new_train, new_target = randomover.fit_resample(train, target["target"])
-        new_train = pd.DataFrame(new_train, columns=train.columns)
-        new_target = pd.DataFrame(new_target, columns=["target"])
-        st.write(f"Upsampled using RANDOMOVERSAMPLER. \nTrain set (class 1): ", new_target[new_target["target"] == 1].shape[0], "\nTrain set (class 0): ", new_target[new_target["target"] == 0].shape[0])
-        return new_train, new_target
-    elif balance_type == BALANCE_OPTS[3]:
-        randomunder = imblearn.under_sampling.RandomUnderSampler(random_state=seed)
-        new_train, new_target = randomunder.fit_resample(train, target["target"])
-        new_train = pd.DataFrame(new_train, columns=train.columns)
-        new_target = pd.DataFrame(new_target, columns=["target"])
-        st.write(f"Downsampled using RandomUnderSampler. \nTrain set (class 1): ", new_target[new_target["target"] == 1].shape[0], "\nTrain set (class 0): ", new_target[new_target["target"] == 0].shape[0])
-        return new_train, new_target
+BALANCE_OPTS = ["DEFAULT", "SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"]
+
+
+def balance_out(balance_type, train, target, seed):
+    """Balance the classes of the rows given. Pass training rows only."""
+    if balance_type == "SMOTE":
+        sampler = SMOTE(random_state=seed)
+    elif balance_type == "RANDOM OVERSAMPLER":
+        sampler = RandomOverSampler(random_state=seed)
+    elif balance_type == "RANDOM UNDERSAMPLER":
+        sampler = RandomUnderSampler(random_state=seed)
     else:
         return train, target #default
-    
+    try:
+        return sampler.fit_resample(train, target)
+    except ValueError as e: #ex: a class with too few rows for SMOTE
+        st.warning(f"COULD NOT BALANCE WITH {balance_type}, USING THE DATA AS IT IS: {e}")
+        return train, target
+
 
 def download_csv(dataframe, name, info):
     csv_file = dataframe.to_csv(index=False)
