@@ -4,7 +4,6 @@ import streamlit as st
 #computational and dataframe
 import pandas as pd
 import numpy as np
-import numbers
 
 #plots
 import matplotlib.pyplot as plt
@@ -18,12 +17,11 @@ from funcs import (get_content, reduce_mem_usage, date_catcher, date_parser_v1, 
      remove_mono_unique, download_csv, model_parameter, build_model, train_model, feature_scaling,\
          balance_out, BALANCE_OPTS, lower_text, parse_date_column, fill_missing,\
              MARKER, read_table, guess_target, encode_target, group_rare,\
-                 with_id_and_target, DEFAULT_PARAMS)
+                 with_id_and_target, DEFAULT_PARAMS, TEXT, is_text, show_plot)
 
 from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns
 
 
-pd.options.mode.chained_assignment = None
 
 plt.rcParams.update({'figure.max_open_warning':0})
 sns.set_theme(style="darkgrid")
@@ -99,13 +97,13 @@ It was picked on the validation rows, so the test score is the fairer one.")
     test_resp[target_col] = result["predictions"]
     st.write(test_resp.head(1000))
     st.write(test_resp.shape)
-    st.markdown(download_csv(test_resp, "MLCPT_TEST_PRED.csv", info="DOWNLOAD TEST PREDICTION FILE"), unsafe_allow_html=True)
+    download_csv(test_resp, "MLCPT_TEST_PRED.csv", info="DOWNLOAD TEST PREDICTION FILE")
     st.write("PREDICTIONS COMPLETE!")
     st.write(f'{test_resp[target_col].nunique()} classes observed. {test_resp.shape}')
 
     target_cp, ax = plt.subplots()
     sns.countplot(data=test_resp, x=target_col)
-    st.pyplot(target_cp)
+    show_plot(target_cp)
     plot_target()
 
 
@@ -220,23 +218,23 @@ def main():
 
             target_cp, ax = plt.subplots()
             sns.countplot(data=df[is_train], x=target_col)
-            st.pyplot(target_cp)
+            show_plot(target_cp)
             plot_target()
             
             if len(datetime_) < 1:
                 st.write("NO DATETIME COLUMN FOUND. SKIPPING......")
             else:
                 with st.spinner("INITIALIZING DATE FEATURE ENGINEERING VIA SANGO SHRINE...."):
-                    date_parser_v1(df, datetime_)
+                    df = date_parser_v1(df, datetime_)
             
-            df = df.apply(lambda col: lower_text(col) if (col.dtype == 'object') else col)
+            df = df.apply(lambda col: lower_text(col) if is_text(col) else col)
 
             st.dataframe(df)
 
             st.write("DATE FEATURE ENGINEERING COMPLETE")
             
             num_df = df.select_dtypes(include=[np.number]).shape[1]
-            obj_df = df.select_dtypes(include='object').shape[1]
+            obj_df = df.select_dtypes(include=TEXT).shape[1]
             if num_df:
                 st.write('Numerical column count: ', num_df)
                 st.code('''df.select_dtypes(include=[np.number])''', language='python')
@@ -247,7 +245,7 @@ def main():
                 #show code
                 st.code(
                 '''#see categorical columns
-df.select_dtypes(include=['object'])
+df.select_dtypes(include=['object', 'string'])
                 ''', language='python')
 
                 st.write(cat_cols[:5])
@@ -316,7 +314,7 @@ df.select_dtypes(include=['object'])
                 with st.spinner('Generating Heatmap...'):
                     heatmap_fig, ax=plt.subplots()
                     sns.heatmap(new_df[new_df[MARKER] == "train"].select_dtypes(include=[np.number]).corr(), annot=True, linewidth=.5, fmt='.1f', ax=ax)
-                    st.pyplot(heatmap_fig)
+                    show_plot(heatmap_fig)
 
                 #show code
                 heatmap_sns()
@@ -369,7 +367,7 @@ df.select_dtypes(include=['object'])
 
             is_train = (new_df[MARKER] == "train").to_numpy()
             features = new_df.drop(columns=NOT_DUMMY)
-            most_categories = features[is_train].select_dtypes(include="object").nunique().max()
+            most_categories = features[is_train].select_dtypes(include=TEXT).nunique().max()
             if most_categories > 5:
                 top = st.slider("KEEP THIS MANY OF THE MOST COMMON CATEGORIES PER COLUMN", 5, 100, 20, 5)
                 rare_train, rare_test, grouped = group_rare(features[is_train], features[~is_train], top)
@@ -404,14 +402,14 @@ df.select_dtypes(include=['object'])
             train_out = with_id_and_target(train_scaled, id_, train_ids, target_col, train_labels)
             st.dataframe(train_out.head(200))
             st.write(train_out.shape)
-            st.markdown(download_csv(train_out, "cpt_train.csv", info="DOWNLOAD TRAIN FILE"), unsafe_allow_html=True)
+            download_csv(train_out, "cpt_train.csv", info="DOWNLOAD TRAIN FILE")
             
             st.subheader("Test Data")
             
             test_out = with_id_and_target(test_scaled, id_, test_id[id_])
             st.dataframe(test_out.head(200))
             st.write(test_out.shape)
-            st.markdown(download_csv(test_out, "cpt_test.csv", info="DOWNLOAD TEST FILE"), unsafe_allow_html=True)
+            download_csv(test_out, "cpt_test.csv", info="DOWNLOAD TEST FILE")
 
             #downsample/upsample
             # _train = _target = None
@@ -429,7 +427,7 @@ df.select_dtypes(include=['object'])
                 
                 st.dataframe(balanced.head(50))
                 st.write(balanced.shape)
-                st.markdown(download_csv(balanced, "cpt_train_balanced.csv", info="DOWNLOAD BALANCED TRAIN FILE"), unsafe_allow_html=True)
+                download_csv(balanced, "cpt_train_balanced.csv", info="DOWNLOAD BALANCED TRAIN FILE")
 
             st.header('TRAINING/TESTING SECTION')
 

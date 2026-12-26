@@ -9,7 +9,20 @@ Visualization included. Code snippets to see what's running under the hood, too.
 
 
 
-[click here: https://mlcpt.herokuapp.com]
+### Run It
+---
+You need Python 3.12.
+
+```
+git clone https://github.com/iameo/ml-cpt
+cd ml-cpt
+pip install -r requirements.txt
+streamlit run src/main.py
+```
+
+To host it on [Streamlit Community Cloud](https://share.streamlit.io), create an app from this repository, with `src/main.py` as the main file and Python 3.12 under the advanced settings.
+
+To run the tests: `pip install pytest`, then `pytest`.
 
 ***SUPPORTS ONLY CLASSIFICATION TASKS*** (for now..)
 

@@ -4,7 +4,6 @@ import streamlit as st
 #computational and dataframe
 import pandas as pd
 import numpy as np
-import numbers
 
 #plots
 import matplotlib.pyplot as plt
@@ -12,9 +11,7 @@ import seaborn as sns
 # import altair as alt
 
 #sklearn - data, metrics and algos
-from sklearn import datasets #tests
 from sklearn.model_selection import train_test_split
-from sklearn.decomposition import PCA
 
 
 #
@@ -23,15 +20,20 @@ from imblearn.under_sampling import RandomUnderSampler
 
 import sklearn
 import sklearn.metrics
-import sys
 
-import datetime
-import base64
-import urllib
+from pathlib import Path
  
 
 #tells train rows from test rows while the two files are cleaned together
 MARKER = "mlcpt_marker"
+
+#pandas 3 keeps text as "string", and mixed columns as "object"
+TEXT = ["object", "string"]
+
+
+def is_text(series):
+    return pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)
+
 
 TARGET_NAMES = ["target", "claim", "prediction", "response"]
 MAX_CLASSES = 50
@@ -201,7 +203,7 @@ def date_parser_v1(df, date_cols):
         df[feat +'_hr'] = df[feat].dt.hour
         df[feat +'_min'] = df[feat].dt.minute
         df[feat +'_secs'] = df[feat].dt.second
-        df.drop(columns=feat, inplace=True)
+    return df.drop(columns=date_cols)
 
 
 #catch columns with 'date' in its name; one of the few methods\
@@ -217,7 +219,12 @@ def id_catcher(dataframe):
     return cols
 
 
-# @st.cache(suppress_st_warning=True)
+#show a plot, then free its memory
+def show_plot(fig):
+    st.pyplot(fig)
+    plt.close(fig)
+
+
 def check_relationship(cols, target, dataframe):
     #plot first 20 features that meets the condition
     df_shape = dataframe.shape[0]
@@ -227,18 +234,18 @@ def check_relationship(cols, target, dataframe):
         n = df_shape/5 if df_shape >= 500 else 200
 
     for feat in cols[:20]:
-        feat_target_plot, r_ax = plt.subplots()
         #do not plot target against target or IDs against target(too many unique values)
-        if feat.lower() == target.lower() or "id" in feat.lower() or feat == MARKER or len(set(dataframe[feat])) >= int(n/4) or dataframe[feat].is_unique or dataframe[feat].is_monotonic:
+        if feat.lower() == target.lower() or "id" in feat.lower() or feat == MARKER or len(set(dataframe[feat])) >= int(n/4) or dataframe[feat].is_unique or dataframe[feat].is_monotonic_increasing:
             continue
         else:
             try:
+                feat_target_plot, r_ax = plt.subplots()
                 sns.barplot(data = dataframe, x=feat, y=target, ax=r_ax)
-                r_ax.set_xticklabels(r_ax.get_xticklabels(), rotation=90, fontsize=6)
+                r_ax.tick_params(axis="x", labelrotation=90, labelsize=6)
             except Exception as e:
                 st.write("EXCEPTION: ", str(e))
             else:
-                st.pyplot(feat_target_plot)
+                show_plot(feat_target_plot)
 
 
 def remove_features(dataframe, cols):
@@ -273,7 +280,7 @@ def group_rare(train, test, top):
     """
     train, test = train.copy(), test.copy()
     grouped = []
-    for col in train.select_dtypes(include="object").columns:
+    for col in train.select_dtypes(include=TEXT).columns:
         counts = train[col].value_counts()
         if len(counts) <= top:
             continue
@@ -298,7 +305,7 @@ def remove_mono_unique(dataframe, keep=()):
             continue
         values = dataframe[col]
         constant = values.nunique(dropna=False) <= 1
-        text_id = values.dtype == object and values.is_unique
+        text_id = is_text(values) and values.is_unique
         row_number = pd.api.types.is_integer_dtype(values) and values.is_unique and values.is_monotonic_increasing
         if constant or text_id or row_number:
             dropped.append(col)
@@ -456,17 +463,10 @@ def balance_out(balance_type, train, target, seed):
 
 
 def download_csv(dataframe, name, info):
-    csv_file = dataframe.to_csv(index=False)
-    b64 = base64.b64encode(csv_file.encode()).decode()
-    return f'<a href="data:file/csv_file;base64,{b64}" download="{name}">{info}</a>'
+    #on_click="ignore": saving a file should not run the app again
+    st.download_button(info, dataframe.to_csv(index=False), file_name=name, mime="text/csv", on_click="ignore")
 
 
-@st.cache(suppress_st_warning=True)
 def get_content(path):
-    resp = ''
-    url = 'https://raw.githubusercontent.com/iameo/ml-cpt/master/' + path
-    try:
-        resp = urllib.request.urlopen(url)
-    except Exception as e:
-        return 'README requires connectivity (or cache)! But do proceed to Explore.'
-    return resp.read().decode("utf-8")
+    """Read a file that sits next to the src folder, such as the README."""
+    return (Path(__file__).parent.parent / path).read_text(encoding="utf-8")
