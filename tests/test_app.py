@@ -98,11 +98,68 @@ def test_balancing_works_with_text_columns(balance_type):
     assert len(results(app)) == 6
 
 
-def test_a_target_that_is_not_classes_shows_a_message():
-    train = make_data(200, 1).assign(sold=np.linspace(0, 1, 200))
+def make_amounts(rows, seed, target=True):
+    df = make_data(rows, seed)
+    if target:
+        df["price"] = df["income"] / 100000 + np.random.RandomState(seed).normal(0, 0.02, rows)
+    return df
+
+
+@pytest.mark.parametrize("metric", ["RMSE", "MAE"])
+def test_regression_from_upload_to_predictions(metric):
+    app = start(to_csv(make_amounts(200, 1)), to_csv(make_amounts(50, 2, target=False)))
+    assert_clean(app)
+    assert next(box for box in app.selectbox if box.label.startswith("WHICH METRIC")).options == ["RMSE", "MAE"]
+    assert not any(box.label.startswith("DOWNSAMPLE") for box in app.selectbox)
+
+    app = press_train(set_repeats(pick(app, "WHICH METRIC", metric), 1))
+    assert_clean(app)
+    assert len(results(app)) == 6
+    scores = [result["score"] for result in results(app).values()]
+    assert scores == sorted(scores)
+    assert scores[0] < app.session_state["run"]["baseline"]["score"] / 2
+    assert list(results(app)["LIGHTGBM"]["importance"].index)[0] == "income"
+    assert not any("COULD NOT EXPLAIN" in warning.value for warning in app.warning)
+
+
+def test_predictions_stay_in_the_range():
+    app = start(to_csv(make_amounts(200, 1)), to_csv(make_amounts(50, 2, target=False)))
+    app = next(box for box in app.checkbox if box.label.startswith("KEEP PREDICTIONS")).check().run()
+    app.number_input[0].set_value(0.45)
+    app = app.number_input[1].set_value(0.55).run()
+    app = press_train(set_repeats(app, 1))
+    assert_clean(app)
+    for result in results(app).values():
+        assert result["predictions"].min() >= 0.45 and result["predictions"].max() <= 0.55
+
+
+def test_split_by_area():
+    rng = np.random.RandomState(0)
+    train = make_amounts(300, 1).assign(x=rng.rand(300), y=rng.rand(300), city=rng.choice(["a", "b"], 300))
+    test = make_amounts(50, 2, target=False).assign(x=rng.rand(50), y=rng.rand(50), city="a")
+    train = train[[col for col in train.columns if col != "price"] + ["price"]]
+    app = start(to_csv(train), to_csv(test))
+    app = pick(app, "HOW SHOULD", "BY AREA")
+    assert_clean(app)
+    assert [next(box for box in app.selectbox if box.label.startswith(name)).value for name in ["FIRST COORD", "SECOND COORD"]] == ["x", "y"]
+    app = press_train(set_repeats(app, 1))
+    assert_clean(app)
+    assert len(results(app)) == 6
+
+
+def test_the_task_can_be_changed():
+    train = make_data(200, 1).assign(sold=np.arange(200) % 5)
     app = start(to_csv(train), to_csv(make_data(50, 2)))
+    task = next(box for box in app.selectbox if box.label.startswith("WHAT ARE YOU PREDICTING"))
+    assert task.value == "CLASSIFICATION"
+    app = task.select("REGRESSION").run()
+    assert_clean(app)
+    assert any("RMSE" in box.options for box in app.selectbox)
+
+    app = start(to_csv(make_data(200, 1, ["no", "yes"])), to_csv(make_data(50, 2)))
+    app = pick(app, "WHAT ARE YOU PREDICTING", "REGRESSION")
     assert not app.exception
-    assert "ONLY CLASSIFICATION IS SUPPORTED" in app.error[0].value
+    assert "NUMBERS ONLY" in app.error[0].value
 
 
 def pick(app, label, value):

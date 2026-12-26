@@ -51,5 +51,16 @@ def split_code(kind):
     blocks = pd.qcut(dates.rank(method="dense"), 6, labels=False)
     [(X[blocks < b], X[blocks == b]) for b in range(1, 6)]
     ''',
+        "BY AREA": '''
+    #cut the map into 8 x 8 areas, and keep each area in one fold
+    areas = pd.cut(lat, 8, labels=False).astype(str) + "-" + pd.cut(lon, 8, labels=False).astype(str)
+    StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed).split(X, y, areas) #GroupKFold for regression
+    ''',
     }
     st.code(code[kind], language='python')
+
+
+def hist_code():
+    st.code('''
+    sns.histplot(train_data["target"], bins=40)
+    ''', language='python')

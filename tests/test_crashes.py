@@ -48,7 +48,7 @@ def test_classes_can_be_encoded_and_restored(labels):
     assert [str(classes[code]) for code in codes] == [str(int(label)) if isinstance(label, float) else str(label) for label in labels]
 
 
-@pytest.mark.parametrize("labels", [[0.5, 1.5, 2.5], range(200), [1, 1, 1]])
+@pytest.mark.parametrize("labels", [np.arange(200) / 3, range(200), [1, 1, 1]])
 def test_targets_that_are_not_classes_give_a_message(labels):
     with pytest.raises(ValueError):
         funcs.encode_target(pd.Series(labels))
