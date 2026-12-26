@@ -48,7 +48,7 @@ def test_classes_can_be_encoded_and_restored(labels):
     assert [str(classes[code]) for code in codes] == [str(int(label)) if isinstance(label, float) else str(label) for label in labels]
 
 
-@pytest.mark.parametrize("labels", [[0.5, 1.5, 2.5], range(200), [1, 1, 1]])
+@pytest.mark.parametrize("labels", [np.arange(200) / 3, range(200), [1, 1, 1]])
 def test_targets_that_are_not_classes_give_a_message(labels):
     with pytest.raises(ValueError):
         funcs.encode_target(pd.Series(labels))
@@ -88,3 +88,9 @@ def test_a_class_with_one_row_does_not_stop_a_model(model):
 def test_f1_averages_over_more_than_two_classes():
     y = np.array([0, 1, 2])
     assert funcs.METRICS["F1"]["score"](y, np.eye(3), y) == 1
+
+
+def test_original_column_names_are_remembered():
+    table = funcs.read_table(upload("train.csv", b"Square_ID,Size,size\n1,2,3\n"))
+    assert list(table.columns) == ["square_id", "size"]
+    assert table.attrs["names"] == {"square_id": "Square_ID", "size": "Size"}

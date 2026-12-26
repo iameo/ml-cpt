@@ -11,7 +11,7 @@ import seaborn as sns
 # import altair as alt
 
 #sklearn - data, metrics and algos
-from sklearn.model_selection import KFold, StratifiedKFold, StratifiedGroupKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, StratifiedGroupKFold
 
 
 #
@@ -56,8 +56,12 @@ def read_table(file):
         raise ValueError(f"COULD NOT READ {getattr(file, 'name', 'THE FILE')}: {e}")
     if table.empty:
         raise ValueError(f"{getattr(file, 'name', 'THE FILE')} HAS NO ROWS.")
-    table.columns = [str(col).lower() for col in table.columns]
-    return table.loc[:, ~table.columns.duplicated()]
+    names = [str(col) for col in table.columns]
+    table.columns = [name.lower() for name in names]
+    table = table.loc[:, ~table.columns.duplicated()]
+    #the submission file needs the names as they were. If two differ only in case, the first is the one kept
+    table.attrs["names"] = {name.lower(): name for name in reversed(names)}
+    return table
 
 
 def guess_target(train_cols, test_cols):
@@ -69,6 +73,27 @@ def guess_target(train_cols, test_cols):
     return only_train[-1] if only_train else train_cols[-1]
 
 
+TASKS = ["CLASSIFICATION", "REGRESSION"]
+
+
+def guess_task(target):
+    """Numbers with fractions, or with many different values, are amounts to predict. The rest are classes."""
+    target = target.dropna()
+    if not pd.api.types.is_numeric_dtype(target) or pd.api.types.is_bool_dtype(target):
+        return "CLASSIFICATION"
+    return "REGRESSION" if (target != target.round()).any() or target.nunique() > 20 else "CLASSIFICATION"
+
+
+def numeric_target(target):
+    """The target as amounts. Raises ValueError if it is text, or always the same."""
+    numbers = pd.to_numeric(target, errors="coerce").astype(float)
+    if not np.isfinite(numbers).all():
+        raise ValueError("REGRESSION NEEDS A TARGET MADE OF NUMBERS ONLY. CHOOSE CLASSIFICATION, OR ANOTHER TARGET.")
+    if numbers.nunique() < 2:
+        raise ValueError("THE TARGET HAS THE SAME VALUE IN EVERY ROW.")
+    return numbers
+
+
 def encode_target(target):
     """Turn class labels, text or numbers, into 0, 1, 2...
 
@@ -76,16 +101,15 @@ def encode_target(target):
     Raises ValueError if the column does not look like classes.
     """
     if pd.api.types.is_numeric_dtype(target) and not pd.api.types.is_bool_dtype(target):
-        if not (target == target.round()).all():
-            raise ValueError("THE TARGET HOLDS FRACTIONS, SO IT IS NOT A SET OF CLASSES. ONLY CLASSIFICATION IS SUPPORTED.")
-        target = target.astype(np.int64)
+        if (target == target.round()).all():
+            target = target.astype(np.int64)
     elif target.map(type).nunique() > 1: #ex: numbers and text in one column
         target = target.astype(str)
     classes, codes = np.unique(target.to_numpy(), return_inverse=True)
     if len(classes) < 2:
         raise ValueError("THE TARGET HAS FEWER THAN TWO CLASSES.")
     if len(classes) > MAX_CLASSES:
-        raise ValueError(f"THE TARGET HAS {len(classes)} DIFFERENT VALUES, SO IT DOES NOT LOOK LIKE CLASSES. ONLY CLASSIFICATION IS SUPPORTED.")
+        raise ValueError(f"THE TARGET HAS {len(classes)} DIFFERENT VALUES, SO IT DOES NOT LOOK LIKE CLASSES. CHOOSE REGRESSION TO PREDICT AN AMOUNT.")
     return pd.Series(codes, index=target.index), classes
 
 
@@ -111,19 +135,35 @@ def _log_loss(y, probability, guess):
     return sklearn.metrics.log_loss(y, probability, labels=range(probability.shape[1]))
 
 
+def _rmse(y, predicted, guess):
+    return float(np.sqrt(np.mean((y - predicted[:, 0]) ** 2)))
+
+
+def _mae(y, predicted, guess):
+    return float(np.mean(np.abs(y - predicted[:, 0])))
+
+
 #on: whether the competition marks the classes or the probabilities you submit
 METRICS = {
     "F1": {"score": _f1, "on": "classes", "lower_is_better": False},
     "ACCURACY": {"score": _accuracy, "on": "classes", "lower_is_better": False},
     "AUC": {"score": _auc, "on": "probabilities", "lower_is_better": False},
     "LOG LOSS": {"score": _log_loss, "on": "probabilities", "lower_is_better": True},
+    "RMSE": {"score": _rmse, "on": "amounts", "lower_is_better": True},
+    "MAE": {"score": _mae, "on": "amounts", "lower_is_better": True},
 }
 
 
 def show_score(metric, value):
     if np.isnan(value):
         return "-"
+    if METRICS[metric]["on"] == "amounts":
+        return f"{value:.4g}" #in the units of the target
     return f"{value:.3f}" if metric == "LOG LOSS" else f"{value*100:.1f}"
+
+
+def metrics_for(task):
+    return [name for name, metric in METRICS.items() if (metric["on"] == "amounts") == (task == "REGRESSION")]
 
 
 #adapted from kaggle(@arjanso)
@@ -252,6 +292,8 @@ def coordinate_catcher(cols):
     words = {col: set(re.split(r"[^a-z]+", col.lower())) for col in cols}
     if any("lat" in found for found in words.values()):
         exact.add("long") #on its own, "long" is just a word
+    if {"x", "y"} <= {col.lower() for col in cols}:
+        exact |= {"x", "y"}
     return [col for col in cols if words[col] & exact or col.lower().endswith(("latitude", "longitude"))]
 
 
@@ -425,25 +467,32 @@ def model_parameter(classifier):
     return param
 
 
-def build_model(classifier, params, seed, cat_features=None):
+def build_model(classifier, params, seed, cat_features=None, regression=False):
+    """A classifier, or its regression twin. params["aim"] is "MAE" when the model should aim for the middle value, not the average."""
+    middle = regression and params.get("aim") == "MAE"
     if classifier == "CATBOOST":
-        from catboost import CatBoostClassifier
-        return CatBoostClassifier(iterations=400, learning_rate=params["learning_rate"], depth=params["max_depth"],\
-            cat_features=cat_features, random_state=seed, silent=True, allow_writing_files=False)
+        from catboost import CatBoostClassifier, CatBoostRegressor
+        kind = CatBoostRegressor if regression else CatBoostClassifier
+        return kind(iterations=400, learning_rate=params["learning_rate"], depth=params["max_depth"],\
+            cat_features=cat_features, random_state=seed, silent=True, allow_writing_files=False, **({"loss_function": "MAE"} if middle else {}))
     if classifier == "KNN":
-        from sklearn.neighbors import KNeighborsClassifier
-        return KNeighborsClassifier(n_neighbors=params["K"])
+        from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+        return (KNeighborsRegressor if regression else KNeighborsClassifier)(n_neighbors=params["K"])
     if classifier == "LIGHTGBM":
-        from lightgbm import LGBMClassifier
-        return LGBMClassifier(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
-            num_leaves=15, n_jobs=-1, random_state=seed, verbose=-1)
+        from lightgbm import LGBMClassifier, LGBMRegressor
+        kind = LGBMRegressor if regression else LGBMClassifier
+        return kind(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
+            num_leaves=15, n_jobs=-1, random_state=seed, verbose=-1, **({"objective": "mae"} if middle else {}))
     if classifier == "RANDOMFOREST":
-        from sklearn.ensemble import RandomForestClassifier
-        return RandomForestClassifier(max_depth=params["max_depth"], n_jobs=-1, random_state=seed)
+        from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+        #a third of the columns per split keeps the trees different, as the classifier does by itself
+        kind, extra = (RandomForestRegressor, {"max_features": 1/3}) if regression else (RandomForestClassifier, {})
+        return kind(max_depth=params["max_depth"], n_jobs=-1, random_state=seed, **extra)
     if classifier == "XGBOOST":
-        from xgboost import XGBClassifier
-        return XGBClassifier(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
-            n_jobs=-1, random_state=seed)
+        from xgboost import XGBClassifier, XGBRegressor
+        kind = XGBRegressor if regression else XGBClassifier
+        return kind(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
+            n_jobs=-1, random_state=seed, **({"objective": "reg:absoluteerror"} if middle else {}))
     raise ValueError(f"UNKNOWN MODEL: {classifier}")
 
 
@@ -456,21 +505,41 @@ def model_input(X):
     return X if text_columns(X) else X.to_numpy()
 
 
+def is_amount(y):
+    """Classes are always coded as whole numbers, and amounts kept as fractions."""
+    return np.asarray(y).dtype.kind == "f"
+
+
 def fit_model(name, params, seed, X, y):
-    """Fit one model. Returns it with the codes of the classes it saw."""
+    """Fit one model. Returns it with the codes of the classes it saw, or None if y holds amounts."""
+    if is_amount(y):
+        model = build_model(name, params, seed, cat_features=text_columns(X) or None, regression=True)
+        return model.fit(model_input(X), y), None
     seen, y_seen = np.unique(y, return_inverse=True) #a very rare class can be missing from a fold
     model = build_model(name, params, seed, cat_features=text_columns(X) or None)
     model.fit(model_input(X), y_seen)
     return model, seen
 
 
-def class_probabilities(model, seen, X, n_classes):
+def predict_rows(model, seen, X, n_classes):
+    """One column of probabilities per class, or a single column of amounts for regression."""
+    if seen is None:
+        return np.asarray(model.predict(model_input(X)), dtype=float).reshape(-1, 1)
     out = np.zeros((len(X), n_classes))
     out[:, seen] = model.predict_proba(model_input(X))
     return out
 
 
-SPLITS = ["RANDOM", "BY GROUP", "BY DATE"]
+SPLITS = ["RANDOM", "BY GROUP", "BY DATE", "BY AREA"]
+
+
+def area_groups(one, other, cells=8):
+    """Cut a map into square-ish areas, so neighbours can stay together. Returns the area of each row."""
+    def cut(values):
+        return pd.cut(pd.to_numeric(values, errors="coerce"), cells, labels=False)
+    first, second = cut(one).reset_index(drop=True), cut(other).reset_index(drop=True)
+    areas = first.astype("Int64").astype(str) + "-" + second.astype("Int64").astype(str)
+    return areas.where(first.notnull() & second.notnull(), None)
 
 
 def make_splits(y, kind="RANDOM", values=None, seed=0, n_folds=5):
@@ -478,6 +547,7 @@ def make_splits(y, kind="RANDOM", values=None, seed=0, n_folds=5):
 
     RANDOM keeps the class shares equal in every fold.
     BY GROUP never puts rows with the same value on both sides, such as one customer's rows.
+    BY AREA is BY GROUP with the areas from area_groups().
     BY DATE always trains on the past and scores on what came next, so the oldest rows are never scored.
     """
     y = np.asarray(y)
@@ -491,17 +561,21 @@ def make_splits(y, kind="RANDOM", values=None, seed=0, n_folds=5):
             raise ValueError("TOO FEW DIFFERENT DATES TO SPLIT BY DATE.")
         return [(rows[blocks < block], rows[blocks == block]) for block in found[1:]]
 
-    if kind == "BY GROUP":
+    if kind in ["BY GROUP", "BY AREA"]:
         groups = pd.Series(np.asarray(values, dtype=object))
         alone = "no group, row " + groups.index.astype(str).to_series(index=groups.index)
         groups = groups.where(groups.notnull(), alone).astype(str)
         if groups.nunique() < 2:
             raise ValueError("THERE IS ONLY ONE GROUP, SO IT CANNOT BE SPLIT.")
-        splitter = StratifiedGroupKFold(min(n_folds, groups.nunique()), shuffle=True, random_state=seed)
-        splits = list(splitter.split(rows, np.zeros(len(y)) if np.bincount(y).min() < 2 else y, groups))
+        n_folds = min(n_folds, groups.nunique())
+        if is_amount(y) or np.bincount(y).min() < 2:
+            splitter = GroupKFold(n_folds, shuffle=True, random_state=seed)
+        else:
+            splitter = StratifiedGroupKFold(n_folds, shuffle=True, random_state=seed)
+        splits = list(splitter.split(rows, y, groups))
         return [(train, held_out) for train, held_out in splits if len(held_out)]
 
-    smallest = np.bincount(y).min()
+    smallest = 0 if is_amount(y) else np.bincount(y).min()
     if smallest >= 2:
         splitter = StratifiedKFold(min(n_folds, smallest), shuffle=True, random_state=seed)
     else:
@@ -557,28 +631,33 @@ def cross_validate(name, params, y, repeats, full, n_classes, balance_type="DEFA
         for (train_rows, held_rows), data in zip(repeat["splits"], repeat["data"]):
             X, X_held = data[form]
             fitted, seen, unbalanced = fit_balanced(name, params, X, y[train_rows], repeat["seed"], balance_type)
-            out[held_rows] = class_probabilities(fitted, seen, X_held, n_classes)
+            out[held_rows] = predict_rows(fitted, seen, X_held, n_classes)
             failed = failed or unbalanced
         held_out.append(out)
         X, X_test = full[form]
         fitted, seen, unbalanced = fit_balanced(name, params, X, y, repeat["seed"], balance_type)
-        test.append(class_probabilities(fitted, seen, X_test, n_classes))
+        test.append(predict_rows(fitted, seen, X_test, n_classes))
         failed = failed or unbalanced
         model = model or fitted
     return {"held_out": held_out, "test": np.mean(test, axis=0), "model": model, "unbalanced": failed}
 
 
-def baseline(y, repeats, n_test, n_classes):
-    """A model that ignores every column and answers with the class shares. A real model must beat it."""
+def baseline(y, repeats, n_test, n_classes, metric="F1"):
+    """A model that ignores every column and answers with the class shares, or the usual amount. A real model must beat it."""
     y = np.asarray(y)
+
+    def answer(rows):
+        if is_amount(y):
+            return np.median(rows) if metric == "MAE" else rows.mean()
+        return np.bincount(rows, minlength=n_classes) / len(rows)
+
     held_out = []
     for repeat in repeats:
         out = np.full((len(y), n_classes), np.nan)
         for train_rows, held_rows in repeat["splits"]:
-            out[held_rows] = np.bincount(y[train_rows], minlength=n_classes) / len(train_rows)
+            out[held_rows] = answer(y[train_rows])
         held_out.append(out)
-    shares = np.bincount(y, minlength=n_classes) / len(y)
-    return {"held_out": held_out, "test": np.tile(shares, (n_test, 1)), "unbalanced": False}
+    return {"held_out": held_out, "test": np.tile(answer(y), (n_test, 1)), "unbalanced": False}
 
 
 def blend(runs):
@@ -607,6 +686,29 @@ def call_classes(probability, y, splits, metric, tune_cutoff):
             others = np.concatenate([rows for other, (_, rows) in enumerate(splits) if other != number])
             guess[held_rows] = probability[held_rows, 1] >= best_cutoff(y[others], probability[others, 1], metric)
     return guess
+
+
+def score_amounts(run, y, repeats, metric, limits=None):
+    """Score held-out amounts. limits is (lowest, highest) if predictions must stay in a range."""
+    y, score = np.asarray(y), METRICS[metric]["score"]
+
+    def keep(values):
+        return values if limits is None else np.clip(values, *limits)
+
+    by_fold = [score(y[rows], keep(held_out[rows]), None) for repeat, held_out in zip(repeats, run["held_out"]) for _, rows in repeat["splits"]]
+    predicted = keep(np.mean(run["held_out"], axis=0))
+    rows = np.flatnonzero(~np.isnan(predicted[:, 0]))
+    return {
+        "rows": rows,
+        "truth": y[rows],
+        "guess": predicted[rows, 0],
+        "cutoff": None,
+        "predictions": keep(run["test"])[:, 0],
+        "score": score(y[rows], predicted[rows], None),
+        "by_fold": np.array(by_fold),
+        "r2": sklearn.metrics.r2_score(y[rows], predicted[rows, 0]),
+        "unbalanced": False,
+    }
 
 
 def score_run(run, y, repeats, classes, metric="F1", tune_cutoff=False):
@@ -663,7 +765,7 @@ def clearly_different(one, other, repeats):
 def make_submission(ids, target, result, metric, classes):
     """The file to submit: classes, or probabilities if that is what the metric marks."""
     out = ids.copy()
-    if METRICS[metric]["on"] == "classes":
+    if METRICS[metric]["on"] != "probabilities":
         out[target] = result["predictions"]
     elif len(classes) == 2:
         out[target] = result["probabilities"][:, 1]
@@ -717,6 +819,17 @@ def scores_by_group(groups, truth, guess, n_classes, smallest=30):
                                  "found (%)": percent(called[y == 1] == 1), "false alarms (%)": percent(called[y == 0] == 1)}
         else:
             table[str(group)] = {"rows": rows.sum(), "accuracy (%)": percent(y == called)}
+    return pd.DataFrame(table).T
+
+
+def errors_by_group(groups, truth, guess, metric, smallest=30):
+    """The error in each group of rows. Groups with fewer rows than smallest are left out."""
+    table = {}
+    for group in sorted(groups.dropna().unique(), key=str):
+        rows = (groups == group).to_numpy()
+        if rows.sum() >= smallest:
+            table[str(group)] = {"rows": rows.sum(), "real average": truth[rows].mean(), "predicted average": guess[rows].mean(),
+                                 metric: METRICS[metric]["score"](truth[rows], guess[rows].reshape(-1, 1), None)}
     return pd.DataFrame(table).T
 
 

@@ -24,7 +24,7 @@ To host it on [Streamlit Community Cloud](https://share.streamlit.io), create an
 
 To run the tests: `pip install pytest`, then `pytest`.
 
-***SUPPORTS ONLY CLASSIFICATION TASKS*** (for now..)
+***SUPPORTS CLASSIFICATION AND REGRESSION TASKS***. The app looks at your target to tell which one you have, and you can change it
 
 
 
@@ -60,8 +60,8 @@ To run the tests: `pip install pytest`, then `pytest`.
 - GetDummies on categorical features (drop_first is True)
 - Choose scaler (Standardization or Normalization)
 - Download your processed dataset(train, test), with the ID and target included
-- Pick the metric the competition uses (F1, accuracy, AUC or log loss). The cutoff, the model comparison, the blend and the submission file all follow it
-- 5-fold cross validation, split the way the competition does it: at random, by group (one customer's rows stay together) or by date (train on the past, score what came next). The app suggests one
+- Pick the metric the competition uses (F1, accuracy, AUC or log loss for classes, RMSE or MAE for amounts). The cutoff, the model comparison, the blend and the submission file all follow it
+- 5-fold cross validation, split the way the competition does it: at random, by group (one customer's rows stay together), by date (train on the past, score what came next) or by area (neighbours on a map stay together). The app suggests one
 - Cleaning is learned inside each fold, so the held-out rows stay unseen
 - Repeat with several seeds for a steadier score, with a "give or take" next to it, and a "no model" line to beat
 - SMOTE, RANDOM OVER/UNDER SAMPLER FOR IMBALANCED DATASET! (applied to the rows a model trains on, never to the rows it is scored on)
@@ -69,6 +69,7 @@ To run the tests: `pip install pytest`, then `pytest`.
 - Cutoff tuned for the metric when there are two classes
 - Nothing trains until you press TRAIN, and the results stay until you train again
 - Detailed report on prediction
+- For regression, predictions can be kept within a range, such as 0 to 1
 - The columns that drive the predictions, from SHAP values
 - Scores for each group in a column, to spot a model that works worse for some rows
 - Save Test prediction to obtain a baseline model score on your Hackathon
@@ -88,4 +89,4 @@ Did you get a score with our test prediction? Kindly include that below(screensh
 
 
 #### UNSUPPORTED DATASET 
-If you have a dataset(classification based) that fails using this app, kindly include it [here](https://github.com/iameo/ml-cpt) as a PR.
+If you have a dataset that fails using this app, kindly include it [here](https://github.com/iameo/ml-cpt) as a PR.
