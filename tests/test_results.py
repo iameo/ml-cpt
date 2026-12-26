@@ -2,7 +2,6 @@
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.neighbors import KNeighborsClassifier
 
 import funcs
 
@@ -86,16 +85,30 @@ def test_lower_text_keeps_numbers_and_missing_values():
     assert pd.isnull(out[4])
 
 
-def test_held_out_rows_are_never_balanced():
+@pytest.mark.parametrize("balance_type", ["DEFAULT", "SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"])
+def test_no_row_is_predicted_by_a_model_that_saw_it(balance_type):
+    #labels are random, so only a leak can score well, and one neighbour finds any leaked copy
     rng = np.random.RandomState(0)
-    X = pd.DataFrame(rng.randn(400, 3), columns=list("abc"))
-    y = pd.Series((rng.rand(400) < 0.2).astype(int))
+    X = pd.DataFrame(rng.randn(600, 3), columns=list("abc"))
+    y = (rng.rand(600) < 0.2).astype(int)
+    folds = funcs.make_folds(y, 1)
+    run = funcs.cross_validate("KNN", {"K": 1}, X, y, X, folds, 1, 2, balance_type)
+    result = funcs.score_run(run, y, folds, np.array([0, 1]))
+    assert len(result["truth"]) == 600
+    assert result["f1"] < 0.4
 
-    def held_out(balance_type):
-        result = funcs.train_model(KNeighborsClassifier(), X, y, X[:5], 1, np.array([0, 1]), balance_type)
-        return result["validation"]["truth"].tolist(), result["test"]["truth"].tolist()
 
-    plain = held_out("DEFAULT")
-    assert (len(plain[0]), len(plain[1])) == (120, 40)
-    assert held_out("SMOTE") == plain
-    assert held_out("RANDOM OVERSAMPLER") == plain
+def test_final_model_is_trained_on_every_row():
+    X = pd.DataFrame({"x": np.arange(50.0)})
+    y = np.arange(50) % 2
+    folds = funcs.make_folds(y, 1)
+    run = funcs.cross_validate("KNN", {"K": 1}, X, y, X, folds, 1, 2)
+    assert (run["test"].argmax(axis=1) == y).all()
+
+
+def test_folds_keep_class_shares_and_survive_a_tiny_class():
+    y = np.array([0] * 80 + [1] * 20)
+    folds = funcs.make_folds(y, 1)
+    assert [y[folds == fold].sum() for fold in range(5)] == [4] * 5
+    assert len(np.unique(funcs.make_folds(np.array([0] * 50 + [1] * 3), 1))) == 3
+    assert len(np.unique(funcs.make_folds(np.array([0] * 50 + [1]), 1))) == 5

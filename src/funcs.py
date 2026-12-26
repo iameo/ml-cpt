@@ -11,7 +11,7 @@ import seaborn as sns
 # import altair as alt
 
 #sklearn - data, metrics and algos
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold
 
 
 #
@@ -291,6 +291,17 @@ def group_rare(train, test, top):
     return train, test, grouped
 
 
+#which column each dummy came from, so scores can be added up per column
+def dummy_sources(features):
+    sources = {}
+    for col in features.columns:
+        if is_text(features[col]):
+            sources.update({f"{col}_{value}": col for value in features[col].dropna().unique()})
+        else:
+            sources[col] = col
+    return sources
+
+
 #remove features a model cannot learn from
 def remove_mono_unique(dataframe, keep=()):
     """Drop constant columns, and columns that only number or name the rows.
@@ -331,57 +342,127 @@ def feature_scaling(train, test):
     return train_scaled, test_scaled
 
 
+#gentle settings, as small datasets are easy to overfit
 DEFAULT_PARAMS = {
-    "CATBOOST": {"learning_rate": 0.05, "eval_metric": "Accuracy"},
+    "CATBOOST": {"learning_rate": 0.04, "max_depth": 5},
     "KNN": {"K": 5},
-    "RANDOMFOREST": {"max_depth": 10, "n_jobs": -1},
-    "XGBOOST": {"max_depth": 4, "n_jobs": -1},
+    "LIGHTGBM": {"learning_rate": 0.04, "max_depth": 5},
+    "RANDOMFOREST": {"max_depth": 10},
+    "XGBOOST": {"learning_rate": 0.05, "max_depth": 3},
 }
+
+#the blend averages the probabilities of these models
+BLEND = "BLEND"
+BLEND_OF = ["CATBOOST", "LIGHTGBM", "RANDOMFOREST"]
 
 
 #set parameter
-def model_parameter(classifier, n_classes=2):
+def model_parameter(classifier):
+    default = DEFAULT_PARAMS[classifier]
     param = dict()
-    if classifier == "CATBOOST":
-        lr = st.sidebar.slider('LEARNING_RATE', 0.01, 1.0, DEFAULT_PARAMS[classifier]['learning_rate'], step=0.01)
-        eval_metric = st.sidebar.selectbox("EVAL_METRIC", ["F1", "AUC"] if n_classes == 2 else ["TotalF1", "Accuracy"])
-        param["eval_metric"] = eval_metric
-        param['learning_rate'] = lr
-    if classifier == "KNN":
-        K = st.sidebar.slider('n_neighbor', 1, 50, DEFAULT_PARAMS[classifier]['K'], step=1)
-        param['K'] = K
-    if classifier == "RANDOMFOREST":
-        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, DEFAULT_PARAMS[classifier]['max_depth'], step=1)
-        param['n_jobs'] = -1
-        param['max_depth'] = depth
-    if classifier == "XGBOOST":
-        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, DEFAULT_PARAMS[classifier]['max_depth'], step=1)
-        param['n_jobs'] = -1
-        param['max_depth'] = depth
-
+    if "learning_rate" in default:
+        param["learning_rate"] = st.sidebar.slider('LEARNING_RATE', 0.01, 1.0, default["learning_rate"], step=0.01)
+    if "max_depth" in default:
+        deepest = 10 if classifier == "CATBOOST" else 40
+        param["max_depth"] = st.sidebar.slider('MAX_DEPTH', 1, deepest, default["max_depth"], step=1)
+    if "K" in default:
+        param["K"] = st.sidebar.slider('n_neighbor', 1, 50, default["K"], step=1)
     return param
 
 
-
-def build_model(classifier, params, seed):
-    clf = None
+def build_model(classifier, params, seed, cat_features=None):
     if classifier == "CATBOOST":
         from catboost import CatBoostClassifier
-        clf = CatBoostClassifier(learning_rate=params['learning_rate'],\
-            random_state=seed, eval_metric=params["eval_metric"], silent=True)
+        return CatBoostClassifier(iterations=400, learning_rate=params["learning_rate"], depth=params["max_depth"],\
+            cat_features=cat_features, random_state=seed, silent=True, allow_writing_files=False)
     if classifier == "KNN":
         from sklearn.neighbors import KNeighborsClassifier
-        clf = KNeighborsClassifier(n_neighbors=params['K'])
+        return KNeighborsClassifier(n_neighbors=params["K"])
+    if classifier == "LIGHTGBM":
+        from lightgbm import LGBMClassifier
+        return LGBMClassifier(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
+            num_leaves=15, n_jobs=-1, random_state=seed, verbose=-1)
     if classifier == "RANDOMFOREST":
         from sklearn.ensemble import RandomForestClassifier
-        clf = RandomForestClassifier(max_depth=params['max_depth'],\
-            n_jobs=params["n_jobs"], random_state=seed)
+        return RandomForestClassifier(max_depth=params["max_depth"], n_jobs=-1, random_state=seed)
     if classifier == "XGBOOST":
         from xgboost import XGBClassifier
-        clf = XGBClassifier(max_depth=params['max_depth'],\
-            n_jobs=params["n_jobs"], random_state=seed)
-    
-    return clf
+        return XGBClassifier(n_estimators=150, learning_rate=params["learning_rate"], max_depth=params["max_depth"],\
+            n_jobs=-1, random_state=seed)
+    raise ValueError(f"UNKNOWN MODEL: {classifier}")
+
+
+def text_columns(X):
+    return [col for col in X.columns if is_text(X[col])]
+
+
+def model_input(X):
+    """Plain arrays, as XGBoost refuses column names with [, ] or <. CatBoost's text columns need the dataframe."""
+    return X if text_columns(X) else X.to_numpy()
+
+
+def fit_model(name, params, seed, X, y):
+    """Fit one model. Returns it with the codes of the classes it saw."""
+    seen, y_seen = np.unique(y, return_inverse=True) #a very rare class can be missing from a fold
+    model = build_model(name, params, seed, cat_features=text_columns(X) or None)
+    model.fit(model_input(X), y_seen)
+    return model, seen
+
+
+def class_probabilities(model, seen, X, n_classes):
+    out = np.zeros((len(X), n_classes))
+    out[:, seen] = model.predict_proba(model_input(X))
+    return out
+
+
+def make_folds(y, seed, n_folds=5):
+    """Split the rows into folds with equal class shares. Returns the fold number of each row."""
+    smallest = np.bincount(y).min()
+    if smallest >= 2:
+        splitter = StratifiedKFold(min(n_folds, smallest), shuffle=True, random_state=seed)
+    else:
+        splitter = KFold(min(n_folds, len(y)), shuffle=True, random_state=seed)
+    folds = np.zeros(len(y), dtype=int)
+    for number, (_, held_out) in enumerate(splitter.split(np.zeros(len(y)), y)):
+        folds[held_out] = number
+    return folds
+
+
+def cross_validate(name, params, X, y, test, folds, seed, n_classes, balance_type="DEFAULT"):
+    """Predict each fold with a model trained on the other folds, then train on every row.
+
+    Returns the probabilities for the train rows (each from a model that never saw the row),
+    the probabilities for the test file, and the final model.
+    """
+    y = np.asarray(y)
+    unbalanced = False
+
+    def fit(rows):
+        nonlocal unbalanced
+        X_fit, y_fit = X[rows], y[rows]
+        #balance only the rows we train on; the held-out rows must stay real
+        if balance_type != "DEFAULT":
+            try:
+                X_fit, y_fit = make_sampler(balance_type, seed).fit_resample(X_fit, y_fit)
+            except ValueError: #ex: a class with too few rows for SMOTE
+                unbalanced = True
+        return fit_model(name, params, seed, X_fit, y_fit)
+
+    held_out = np.zeros((len(y), n_classes))
+    for fold in np.unique(folds):
+        rows = folds == fold
+        held_out[rows] = class_probabilities(*fit(~rows), X[rows], n_classes)
+    model, seen = fit(np.ones(len(y), dtype=bool))
+    return {"held_out": held_out, "test": class_probabilities(model, seen, test, n_classes), "model": model, "unbalanced": unbalanced}
+
+
+def blend(runs):
+    """Average the probabilities of several cross validated models."""
+    return {
+        "held_out": np.mean([run["held_out"] for run in runs], axis=0),
+        "test": np.mean([run["test"] for run in runs], axis=0),
+        "unbalanced": any(run["unbalanced"] for run in runs),
+    }
 
 
 def best_cutoff(y_true, probability):
@@ -391,45 +472,87 @@ def best_cutoff(y_true, probability):
     return float(cutoffs[int(np.argmax(scores))])
 
 
-def train_model(model, X, y, test, seed, classes, balance_type="DEFAULT", tune_cutoff=False):
-    """Train on 60% of the rows, and score on the other 40% (30% validation, 10% test).
+def score_run(run, y, folds, classes, tune_cutoff=False):
+    """Turn probabilities into classes and score them on the held-out rows.
 
-    With two classes and tune_cutoff, the cutoff is chosen on the validation rows, so
-    judge it by the test score. Returns a dict with the scores, reports and predictions.
+    With two classes and tune_cutoff, each fold is scored with a cutoff picked on the
+    other folds, so the score is fair. The test file gets the cutoff picked on every row.
     """
-    #keep the class shares equal in every part, when each class has enough rows
-    def shares(labels):
-        return labels if np.bincount(labels).min() >= 10 else None
-
-    X_train, X_rest, y_train, y_rest = train_test_split(X, y, test_size=.4, random_state=seed, stratify=shares(y))
-    X_test, X_val, y_test, y_val = train_test_split(X_rest, y_rest, test_size=.75, random_state=seed, stratify=shares(y_rest))
-    sizes = [len(X_train), len(X_val), len(X_test)]
-    #balance only the rows we train on; the held-out rows must stay real
-    X_train, y_train = balance_out(balance_type, X_train, y_train, seed)
-
-    #plain arrays, as XGBoost refuses column names with [, ] or <
-    model.fit(X_train.to_numpy(), np.ravel(y_train))
-
-    cutoff = None
+    y = np.asarray(y)
+    held_out, test = run["held_out"], run["test"]
+    guess, predicted, cutoff = held_out.argmax(axis=1), test.argmax(axis=1), None
     if tune_cutoff and len(classes) == 2:
-        cutoff = best_cutoff(y_val, model.predict_proba(X_val.to_numpy())[:, 1])
+        for fold in np.unique(folds):
+            rows = folds == fold
+            guess[rows] = held_out[rows, 1] >= best_cutoff(y[~rows], held_out[~rows, 1])
+        cutoff = best_cutoff(y, held_out[:, 1])
+        predicted = (test[:, 1] >= cutoff).astype(int)
 
-    def predict(rows):
-        if cutoff is not None:
-            return (model.predict_proba(rows.to_numpy())[:, 1] >= cutoff).astype(int)
-        return np.ravel(model.predict(rows.to_numpy())).astype(int)
+    by_fold = [f1(y[folds == fold], guess[folds == fold], len(classes)) for fold in np.unique(folds)]
+    return {
+        "truth": y,
+        "guess": guess,
+        "cutoff": cutoff,
+        "predictions": classes[predicted], #back to the original labels
+        "accuracy": sklearn.metrics.accuracy_score(y, guess),
+        "f1": f1(y, guess, len(classes)),
+        "f1_by_fold": by_fold,
+        "report": sklearn.metrics.classification_report(y, guess, labels=range(len(classes)),\
+            target_names=[str(label) for label in classes], zero_division=0),
+        "unbalanced": run["unbalanced"],
+    }
 
-    result = {"sizes": sizes, "cutoff": cutoff, "predictions": classes[predict(test)]}
-    names = [str(label) for label in classes]
-    for part, rows, truth in [("validation", X_val, y_val), ("test", X_test, y_test)]:
-        guess = predict(rows)
-        result[part] = {
-            "truth": np.asarray(truth),
-            "accuracy": sklearn.metrics.accuracy_score(truth, guess),
-            "f1": f1(truth, guess, len(classes)),
-            "report": sklearn.metrics.classification_report(truth, guess, labels=range(len(classes)), target_names=names, zero_division=0),
-        }
-    return result
+
+def column_importance(model, X, sources, seed, max_rows=500):
+    """How much each column moves the predictions, as a share of 100, from SHAP values.
+
+    sources says which column each feature came from, so dummies are added up.
+    """
+    import shap
+    rows = X.sample(min(max_rows, len(X)), random_state=seed)
+    data = model_input(rows)
+    if text_columns(rows):
+        from catboost import Pool
+        data = Pool(rows, cat_features=text_columns(rows))
+    values = np.asarray(shap.TreeExplainer(model).shap_values(data))
+    if values.ndim == 2:
+        values = values[:, :, None] #one output for two classes
+    columns = pd.Index([sources.get(col, col) for col in rows.columns])
+    totals = {col: np.abs(values[:, columns == col].sum(axis=1)).mean() for col in columns.unique()}
+    totals = pd.Series(totals)
+    return (100 * totals / max(totals.sum(), 1e-12)).sort_values(ascending=False)
+
+
+def group_columns(features, most=10):
+    """The columns that split the rows into a few groups."""
+    return features[[col for col in features.columns if 2 <= features[col].nunique() <= most]].reset_index(drop=True)
+
+
+def scores_by_group(groups, truth, guess, n_classes, smallest=30):
+    """Score each group of rows on its own. Groups with fewer rows than smallest are left out."""
+    def percent(values):
+        return 100 * values.mean() if len(values) else np.nan
+
+    table = {}
+    for group in sorted(groups.dropna().unique(), key=str):
+        rows = (groups == group).to_numpy()
+        if rows.sum() < smallest:
+            continue
+        y, called = truth[rows], guess[rows]
+        if n_classes == 2:
+            table[str(group)] = {"rows": rows.sum(), "really positive (%)": percent(y == 1), "predicted positive (%)": percent(called == 1),
+                                 "found (%)": percent(called[y == 1] == 1), "false alarms (%)": percent(called[y == 0] == 1)}
+        else:
+            table[str(group)] = {"rows": rows.sum(), "accuracy (%)": percent(y == called)}
+    return pd.DataFrame(table).T
+
+
+def biggest_gap(table):
+    """The widest difference between two groups in how often the model is right."""
+    checks = [col for col in ["found (%)", "false alarms (%)", "accuracy (%)"] if col in table]
+    if len(table) < 2:
+        return 0.0
+    return float((table[checks].max() - table[checks].min()).max())
 
 
 #put the ID and target back next to the cleaned features
@@ -445,18 +568,20 @@ def with_id_and_target(features, id_name=None, ids=None, target_name=None, label
 BALANCE_OPTS = ["DEFAULT", "SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"]
 
 
-def balance_out(balance_type, train, target, seed):
-    """Balance the classes of the rows given. Pass training rows only."""
+def make_sampler(balance_type, seed):
     if balance_type == "SMOTE":
-        sampler = SMOTE(random_state=seed)
-    elif balance_type == "RANDOM OVERSAMPLER":
-        sampler = RandomOverSampler(random_state=seed)
-    elif balance_type == "RANDOM UNDERSAMPLER":
-        sampler = RandomUnderSampler(random_state=seed)
-    else:
-        return train, target #default
+        return SMOTE(random_state=seed)
+    if balance_type == "RANDOM OVERSAMPLER":
+        return RandomOverSampler(random_state=seed)
+    return RandomUnderSampler(random_state=seed)
+
+
+def balance_out(balance_type, train, target, seed):
+    """Balance the classes of the rows given, for the balanced download."""
+    if balance_type == "DEFAULT":
+        return train, target
     try:
-        return sampler.fit_resample(train, target)
+        return make_sampler(balance_type, seed).fit_resample(train, target)
     except ValueError as e: #ex: a class with too few rows for SMOTE
         st.warning(f"COULD NOT BALANCE WITH {balance_type}, USING THE DATA AS IT IS: {e}")
         return train, target

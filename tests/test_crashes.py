@@ -54,17 +54,29 @@ def test_targets_that_are_not_classes_give_a_message(labels):
         funcs.encode_target(pd.Series(labels))
 
 
-@pytest.mark.parametrize("model", ["CATBOOST", "KNN", "RANDOMFOREST", "XGBOOST"])
+@pytest.mark.parametrize("model", list(funcs.DEFAULT_PARAMS))
 @pytest.mark.parametrize("labels", [["no", "yes"], ["high", "low", "mid"]])
 def test_every_model_predicts_the_original_labels(model, labels):
     rng = np.random.RandomState(0)
     X = pd.DataFrame(rng.randn(150, 2), columns=["size_<10", "b"])
     y, classes = funcs.encode_target(pd.Series(rng.choice(labels, 150)))
-    clf = funcs.build_model(model, funcs.DEFAULT_PARAMS[model], 1)
-    result = funcs.train_model(clf, X, y, X[:10], 1, classes, tune_cutoff=True)
+    folds = funcs.make_folds(y, 1)
+    run = funcs.cross_validate(model, funcs.DEFAULT_PARAMS[model], X, y, X[:10], folds, 1, len(classes))
+    result = funcs.score_run(run, y, folds, classes, tune_cutoff=True)
     assert set(result["predictions"]) <= set(labels)
-    assert 0 <= result["test"]["f1"] <= 1
+    assert run["held_out"].sum(axis=1) == pytest.approx(1)
     assert (result["cutoff"] is None) == (len(labels) == 3)
+
+
+@pytest.mark.parametrize("model", list(funcs.DEFAULT_PARAMS))
+def test_a_class_with_one_row_does_not_stop_a_model(model):
+    rng = np.random.RandomState(0)
+    X = pd.DataFrame(rng.randn(61, 2), columns=["a", "b"])
+    y = np.array([0, 1] * 30 + [2])
+    folds = funcs.make_folds(y, 1)
+    run = funcs.cross_validate(model, funcs.DEFAULT_PARAMS[model], X, y, X[:5], folds, 1, 3, "SMOTE")
+    assert run["unbalanced"]
+    assert run["held_out"].shape == (61, 3)
 
 
 def test_f1_averages_over_more_than_two_classes():

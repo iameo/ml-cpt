@@ -14,10 +14,12 @@ import seaborn as sns
 
 
 from funcs import (get_content, reduce_mem_usage, date_catcher, date_parser_v1, check_relationship, remove_features,\
-     remove_mono_unique, download_csv, model_parameter, build_model, train_model, feature_scaling,\
+     remove_mono_unique, download_csv, model_parameter, feature_scaling,\
          balance_out, BALANCE_OPTS, lower_text, parse_date_column, fill_missing,\
              MARKER, read_table, guess_target, encode_target, group_rare,\
-                 with_id_and_target, DEFAULT_PARAMS, TEXT, is_text, show_plot)
+                 with_id_and_target, DEFAULT_PARAMS, TEXT, is_text, show_plot,\
+                     BLEND, BLEND_OF, dummy_sources, make_folds, cross_validate, blend, score_run,\
+                         column_importance, group_columns, scores_by_group, biggest_gap)
 
 from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns
 
@@ -28,7 +30,7 @@ sns.set_theme(style="darkgrid")
 
 
 COMPARE = 'COMPARE ALL'
-MODELS = ['CATBOOST', 'KNN', 'RANDOMFOREST', 'XGBOOST']
+MODELS = ['CATBOOST', 'KNN', 'LIGHTGBM', 'RANDOMFOREST', 'XGBOOST']
 SCALER = ["STANDARDSCALER", "MIN-MAX SCALER"]
 
 def date_month():
@@ -51,17 +53,69 @@ def on_completion():
 
 
 
-def train_all(names, params, X, y, test, seed, classes, balance_type, tune_cutoff):
-    """Train each named model. Returns the results by name, best validation F1 first."""
-    results = {}
-    for name in names:
+def train_all(params, X, X_text, y, test, test_text, sources, seed, classes, balance_type, tune_cutoff):
+    """Cross validate each model in params. Returns the results by name, best F1 first.
+
+    X holds dummies. X_text holds the same rows with text columns as they are, for CatBoost.
+    """
+    folds = make_folds(y, seed)
+    runs, results = {}, {}
+    for name in params:
         with st.spinner(f"TRAINING {name}....."):
+            #SMOTE mixes rows, which only works on numbers
+            as_text = name == "CATBOOST" and balance_type != "SMOTE"
+            rows, test_rows = (X_text, test_text) if as_text else (X, test)
             try:
-                results[name] = train_model(build_model(name, params[name], seed), X, y, test, seed, classes, balance_type, tune_cutoff)
-                results[name]["params"] = params[name]
+                runs[name] = cross_validate(name, params[name], rows, y, test_rows, folds, seed, len(classes), balance_type)
+                results[name] = score_run(runs[name], y, folds, classes, tune_cutoff)
             except Exception as e:
                 st.error(f"{name} FAILED TO COMPLETE: {e}")
-    return dict(sorted(results.items(), key=lambda item: item[1]["validation"]["f1"], reverse=True))
+                continue
+            results[name]["params"] = params[name]
+            results[name]["importance"] = None
+            if name != "KNN": #SHAP is quick for trees only
+                try:
+                    results[name]["importance"] = column_importance(runs[name]["model"], rows, sources, seed)
+                except Exception as e:
+                    st.warning(f"COULD NOT EXPLAIN {name}: {e}")
+
+    if all(name in results for name in BLEND_OF):
+        results[BLEND] = score_run(blend([runs[name] for name in BLEND_OF]), y, folds, classes, tune_cutoff)
+        results[BLEND]["params"] = {"average of": BLEND_OF}
+        shares = [results[name]["importance"] for name in BLEND_OF if results[name]["importance"] is not None]
+        results[BLEND]["importance"] = pd.concat(shares, axis=1).mean(axis=1).sort_values(ascending=False) if shares else None
+    return dict(sorted(results.items(), key=lambda item: item[1]["f1"], reverse=True))
+
+
+def show_importance(importance):
+    st.subheader("WHAT DRIVES THE PREDICTIONS")
+    if importance is None:
+        st.write("NOT AVAILABLE FOR THIS MODEL.")
+        return
+    top = importance.head(15)[::-1]
+    fig, ax = plt.subplots()
+    ax.barh(top.index.astype(str), top.to_numpy())
+    ax.set_xlabel("share of the effect on predictions (%), from SHAP values")
+    show_plot(fig)
+    st.write("[what the model uses is not always what causes the outcome]")
+
+
+def show_groups(groups, result, n_classes, positive):
+    st.subheader("DOES IT WORK EQUALLY WELL FOR EVERY GROUP?")
+    tables = {col: scores_by_group(groups[col], result["truth"], result["guess"], n_classes) for col in groups.columns}
+    tables = {col: table for col, table in tables.items() if len(table) > 1}
+    if not tables:
+        st.write("NO COLUMN SPLITS THE ROWS INTO A FEW GROUPS OF AT LEAST 30.")
+        return
+    #widest gap first, so the column that needs a look is the one on screen
+    ordered = sorted(tables, key=lambda col: biggest_gap(tables[col]), reverse=True)
+    col = st.selectbox("COMPARE GROUPS IN: ", ordered)
+    st.table(tables[col].map(lambda value: f"{value:.0f}"))
+    if n_classes == 2:
+        st.write(f"positive means {positive}. found: positives the model caught. false alarms: other rows it called positive.")
+    gap = biggest_gap(tables[col])
+    if gap >= 10:
+        st.warning(f"THE MODEL DIFFERS BY UP TO {gap:.0f} POINTS BETWEEN GROUPS IN {col}. CHECK THAT THIS IS ACCEPTABLE, ABOVE ALL IF THE COLUMN DESCRIBES PEOPLE.")
 
 
 def show_results(run):
@@ -74,25 +128,30 @@ def show_results(run):
         st.subheader("MODEL COMPARISON")
         st.table(pd.DataFrame([{
             "model": model,
-            f"validation {f1_name} (%)": f"{result['validation']['f1']*100:.1f}",
-            f"test {f1_name} (%)": f"{result['test']['f1']*100:.1f}",
-            "test accuracy (%)": f"{result['test']['accuracy']*100:.1f}",
+            f"{f1_name} (%)": f"{result['f1']*100:.1f}",
+            "lowest and highest fold (%)": f"{min(result['f1_by_fold'])*100:.1f} to {max(result['f1_by_fold'])*100:.1f}",
+            "accuracy (%)": f"{result['accuracy']*100:.1f}",
         } for model, result in results.items()]).set_index("model"))
-        st.write(f"{name} HAS THE BEST VALIDATION F1. PICK ANOTHER TO SEE ITS REPORT AND PREDICTIONS.")
+        st.write(f"{name} HAS THE BEST F1. GAPS SMALLER THAN THE SPREAD BETWEEN FOLDS MAY BE LUCK. PICK ANOTHER MODEL TO SEE ITS REPORT AND PREDICTIONS.")
         name = st.selectbox("SHOW RESULTS FOR: ", list(results))
 
     result = results[name]
     st.write("MODEL: ", name, result["params"])
-    st.write("TRAIN-VAL-TEST SPLIT (60%:30%:10%): ", " : ".join(str(size) for size in result["sizes"]))
+    st.write(f"SCORED WITH {len(result['f1_by_fold'])}-FOLD CROSS VALIDATION: each of the {len(result['truth'])} train rows is \
+predicted by a model that never saw it. The test file is then predicted by a model trained on every row.")
+    if result["unbalanced"]:
+        st.warning("A CLASS HAD TOO FEW ROWS TO BALANCE, SO SOME MODELS WERE TRAINED ON THE DATA AS IT IS.")
     if result["cutoff"] is not None:
-        st.write(f"CUTOFF: a row is called {run['positive']} when its probability is at least {result['cutoff']:.2f}. \
-It was picked on the validation rows, so the test score is the fairer one.")
-    for part in ["validation", "test"]:
-        st.write(f"{part.upper()} PARTITION REPORT")
-        st.text(result[part]["report"])
-        st.write(f"{part.upper()} Accuracy: ", np.round(result[part]["accuracy"]*100, 1), '(%)')
-        st.write(f"{part.upper()} {f1_name}: ", np.round(result[part]["f1"]*100, 1), '(%)')
+        st.write(f"CUTOFF: a row is called {run['positive']} when its probability is at least {result['cutoff']:.2f}.")
+    st.write("CROSS VALIDATION REPORT")
+    st.code(result["report"], language=None)
+    st.write("Accuracy: ", np.round(result["accuracy"]*100, 1), '(%)')
+    st.write(f"{f1_name}: ", np.round(result["f1"]*100, 1), '(%)')
 
+    show_importance(result["importance"])
+    show_groups(run["groups"], result, run["n_classes"], run["positive"])
+
+    st.subheader("PREDICTIONS")
     test_resp = test_id.copy()
     test_resp[target_col] = result["predictions"]
     st.write(test_resp.head(1000))
@@ -367,6 +426,13 @@ df.select_dtypes(include=['object', 'string'])
 
             is_train = (new_df[MARKER] == "train").to_numpy()
             features = new_df.drop(columns=NOT_DUMMY)
+            #CatBoost reads text columns itself, rare categories included
+            text_features = features.copy()
+            for col in text_features.select_dtypes(include=TEXT).columns:
+                text_features[col] = text_features[col].fillna("missing").astype(str)
+            text_train = text_features[is_train].reset_index(drop=True)
+            text_test = text_features[~is_train].reset_index(drop=True)
+
             most_categories = features[is_train].select_dtypes(include=TEXT).nunique().max()
             if most_categories > 5:
                 top = st.slider("KEEP THIS MANY OF THE MOST COMMON CATEGORIES PER COLUMN", 5, 100, 20, 5)
@@ -375,6 +441,7 @@ df.select_dtypes(include=['object', 'string'])
                 if grouped:
                     st.write("RARE CATEGORIES GROUPED AS 'other' IN: ", ", ".join(grouped))
 
+            sources = dummy_sources(features)
             with st.spinner('Getting dummies....'):
                 dum_df = pd.get_dummies(features, drop_first=True)
 
@@ -437,20 +504,22 @@ df.select_dtypes(include=['object', 'string'])
             if model == COMPARE:
                 params = {name: DEFAULT_PARAMS[name] for name in MODELS}
             else:
-                params = {model: model_parameter(model, unique_class)}
+                params = {model: model_parameter(model)}
             tune_cutoff = unique_class == 2 and st.checkbox("TUNE THE CUTOFF FOR F1 (instead of calling a class at 50%)", value=True)
 
             #one training run belongs to these files, columns and settings
             data_key = (train_df.name, train_df.size, test_df.name, test_df.size, target_col, id_)
-            settings_key = (int(pd.util.hash_pandas_object(train_out).sum()), int(pd.util.hash_pandas_object(test_out).sum()),\
+            settings_key = (int(pd.util.hash_pandas_object(text_features).sum()), int(pd.util.hash_pandas_object(train_out).sum()), int(pd.util.hash_pandas_object(test_out).sum()),\
                             seed, balance_type, tune_cutoff, str(params))
 
             if st.button("TRAIN"):
-                results = train_all(list(params), params, train_scaled, dum_train_y["target"], test_scaled, seed, classes, balance_type, tune_cutoff)
+                results = train_all(params, train_scaled, text_train, dum_train_y["target"].to_numpy(), test_scaled, text_test,\
+                                    sources, seed, classes, balance_type, tune_cutoff)
                 if results:
                     st.session_state["run"] = {
                         "data_key": data_key, "settings_key": settings_key, "results": results, "test_id": test_id,
                         "target_col": target_col, "n_classes": unique_class, "positive": classes[-1],
+                        "groups": group_columns(text_train),
                     }
                     on_completion()()
                 else:

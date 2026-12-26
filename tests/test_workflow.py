@@ -1,6 +1,7 @@
 """The parts that make the app quick to use in a hackathon."""
 import numpy as np
 import pandas as pd
+import pytest
 from sklearn.metrics import f1_score
 
 import funcs
@@ -28,3 +29,36 @@ def test_downloads_carry_the_id_and_target():
     features = pd.DataFrame({"x": [0.1, 0.2]}, index=[3, 5])
     out = funcs.with_id_and_target(features, "id", pd.Series(["a", "b"], index=[7, 9]), "claim", np.array(["no", "yes"]))
     assert out.to_dict("list") == {"id": ["a", "b"], "x": [0.1, 0.2], "claim": ["no", "yes"]}
+
+
+def test_blend_averages_the_models():
+    one = {"held_out": np.array([[1.0, 0.0]]), "test": np.array([[0.8, 0.2]]), "unbalanced": False}
+    two = {"held_out": np.array([[0.0, 1.0]]), "test": np.array([[0.4, 0.6]]), "unbalanced": True}
+    both = funcs.blend([one, two])
+    assert both["held_out"].tolist() == [[0.5, 0.5]]
+    assert both["test"][0] == pytest.approx([0.6, 0.4])
+    assert both["unbalanced"]
+
+
+@pytest.mark.parametrize("model", ["CATBOOST", "LIGHTGBM", "RANDOMFOREST", "XGBOOST"])
+@pytest.mark.parametrize("n_classes", [2, 3])
+def test_importance_finds_the_column_that_matters(model, n_classes):
+    rng = np.random.RandomState(0)
+    text = pd.DataFrame({"noise": rng.randn(300), "city": rng.choice(["a", "b", "c"], 300)})
+    y = text["city"].map({"a": 0, "b": 1, "c": n_classes - 1}).to_numpy()
+    X = text if model == "CATBOOST" else pd.get_dummies(text, drop_first=True).astype(float)
+    fitted, _ = funcs.fit_model(model, funcs.DEFAULT_PARAMS[model], 1, X, y)
+    importance = funcs.column_importance(fitted, X, funcs.dummy_sources(text), 1)
+    assert importance.index.tolist() == ["city", "noise"]
+    assert importance.sum() == pytest.approx(100)
+
+
+def test_group_scores_show_who_the_model_fails():
+    groups = pd.Series(["m"] * 40 + ["f"] * 40 + ["x"] * 5)
+    truth = np.array([0, 1] * 20 + [0, 1] * 20 + [1] * 5)
+    guess = np.array([0, 1] * 20 + [0, 0] * 20 + [1] * 5)
+    table = funcs.scores_by_group(groups, truth, guess, 2)
+    assert table.index.tolist() == ["f", "m"] #x has too few rows
+    assert table["found (%)"].tolist() == [0, 100]
+    assert table["false alarms (%)"].tolist() == [0, 0]
+    assert funcs.biggest_gap(table) == 100
