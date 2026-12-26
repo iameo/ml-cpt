@@ -678,15 +678,18 @@ def column_importance(model, X, sources, seed, max_rows=500):
 
     sources says which column each feature came from, so dummies are added up.
     """
-    import shap
     rows = X.sample(min(max_rows, len(X)), random_state=seed)
-    data = model_input(rows)
-    if text_columns(rows):
+    if hasattr(model, "get_all_params"):
+        #CatBoost works out its own SHAP values: shap 0.54 reads past the end of its trees for 3 or more classes, and can crash the app
         from catboost import Pool
-        data = Pool(rows, cat_features=text_columns(rows))
-    values = np.asarray(shap.TreeExplainer(model).shap_values(data))
-    if values.ndim == 2:
-        values = values[:, :, None] #one output for two classes
+        values = model.get_feature_importance(Pool(rows, cat_features=text_columns(rows) or None), type="ShapValues")
+        values = values[..., :-1] #the last one is the average, not a column
+        values = values[:, :, None] if values.ndim == 2 else values.transpose(0, 2, 1)
+    else:
+        import shap
+        values = np.asarray(shap.TreeExplainer(model).shap_values(model_input(rows)))
+        if values.ndim == 2:
+            values = values[:, :, None] #one output for two classes
     columns = pd.Index([sources.get(col, col) for col in rows.columns])
     totals = {col: np.abs(values[:, columns == col].sum(axis=1)).mean() for col in columns.unique()}
     totals = pd.Series(totals)

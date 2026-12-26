@@ -137,3 +137,20 @@ def test_random_folds_keep_class_shares_and_survive_a_tiny_class():
     assert [y[held].sum() for _, held in funcs.make_splits(y)] == [4] * 5
     assert len(funcs.make_splits(np.array([0] * 50 + [1] * 3))) == 3
     assert len(funcs.make_splits(np.array([0] * 50 + [1]))) == 5
+
+
+@pytest.mark.parametrize("n_classes", [2, 3])
+@pytest.mark.parametrize("text", [True, False])
+def test_catboost_is_explained_without_the_shap_loader(monkeypatch, n_classes, text):
+    #the loader reads outside its arrays for 3 classes, which stops the whole app at random
+    import shap
+    monkeypatch.setattr(shap, "TreeExplainer", None)
+    rng = np.random.RandomState(0)
+    X = pd.DataFrame({"useful": rng.randn(200), "noise": rng.randn(200)})
+    if text:
+        X["city"] = rng.choice(["a", "b"], 200)
+    y = pd.cut(X["useful"], [-9, 0, 9] if n_classes == 2 else [-9, -0.5, 0.5, 9], labels=False).to_numpy()
+    model, _ = funcs.fit_model("CATBOOST", funcs.DEFAULT_PARAMS["CATBOOST"], 1, X, y)
+    importance = funcs.column_importance(model, X, {}, seed=1)
+    assert importance.index[0] == "useful" and importance.sum() == pytest.approx(100)
+    assert set(importance.index) == set(X.columns)
