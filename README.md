@@ -54,15 +54,19 @@ To run the tests: `pip install pytest`, then `pytest`.
 - Retain Missing Data as you want(default is 50%) and you can also choose how to treat the missing data(default is mode)
 - Visualization
 - Selecting features to drop
+- Keep columns the rules do not allow (coordinates, for example) out of every model, and still have them in the cleaned download
 - Constant and ID-like columns dropping (ID has been stored before this)
 - Rare categories grouped as "other", keeping as many of the common ones as you want (default is 20)
 - GetDummies on categorical features (drop_first is True)
 - Choose scaler (Standardization or Normalization)
 - Download your processed dataset(train, test), with the ID and target included
-- 5-fold cross validation: every train row is scored by a model that never saw it, then the final model trains on all of them
+- Pick the metric the competition uses (F1, accuracy, AUC or log loss). The cutoff, the model comparison, the blend and the submission file all follow it
+- 5-fold cross validation, split the way the competition does it: at random, by group (one customer's rows stay together) or by date (train on the past, score what came next). The app suggests one
+- Cleaning is learned inside each fold, so the held-out rows stay unseen
+- Repeat with several seeds for a steadier score, with a "give or take" next to it, and a "no model" line to beat
 - SMOTE, RANDOM OVER/UNDER SAMPLER FOR IMBALANCED DATASET! (applied to the rows a model trains on, never to the rows it is scored on)
 - Algorithm selection (Catboost, Knn, LightGBM, RandomForest and Xgboost), or compare all five and a blend at once
-- Cutoff tuned for F1 when there are two classes
+- Cutoff tuned for the metric when there are two classes
 - Nothing trains until you press TRAIN, and the results stay until you train again
 - Detailed report on prediction
 - The columns that drive the predictions, from SHAP values

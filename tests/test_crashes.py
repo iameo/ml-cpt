@@ -54,17 +54,23 @@ def test_targets_that_are_not_classes_give_a_message(labels):
         funcs.encode_target(pd.Series(labels))
 
 
+def cross_validate(model, X, y, n_classes, balance_type="DEFAULT"):
+    splits = funcs.make_splits(y, seed=1)
+    repeats = [{"seed": 1, "splits": splits, "data": [funcs.prepare(X.iloc[a], X.iloc[b]) for a, b in splits]}]
+    full = funcs.prepare(X, X[:10])
+    return funcs.cross_validate(model, funcs.DEFAULT_PARAMS[model], y, repeats, full, n_classes, balance_type), repeats
+
+
 @pytest.mark.parametrize("model", list(funcs.DEFAULT_PARAMS))
 @pytest.mark.parametrize("labels", [["no", "yes"], ["high", "low", "mid"]])
 def test_every_model_predicts_the_original_labels(model, labels):
     rng = np.random.RandomState(0)
     X = pd.DataFrame(rng.randn(150, 2), columns=["size_<10", "b"])
     y, classes = funcs.encode_target(pd.Series(rng.choice(labels, 150)))
-    folds = funcs.make_folds(y, 1)
-    run = funcs.cross_validate(model, funcs.DEFAULT_PARAMS[model], X, y, X[:10], folds, 1, len(classes))
-    result = funcs.score_run(run, y, folds, classes, tune_cutoff=True)
+    run, repeats = cross_validate(model, X, y, len(classes))
+    result = funcs.score_run(run, y, repeats, classes, tune_cutoff=True)
     assert set(result["predictions"]) <= set(labels)
-    assert run["held_out"].sum(axis=1) == pytest.approx(1)
+    assert run["held_out"][0].sum(axis=1) == pytest.approx(1)
     assert (result["cutoff"] is None) == (len(labels) == 3)
 
 
@@ -73,11 +79,12 @@ def test_a_class_with_one_row_does_not_stop_a_model(model):
     rng = np.random.RandomState(0)
     X = pd.DataFrame(rng.randn(61, 2), columns=["a", "b"])
     y = np.array([0, 1] * 30 + [2])
-    folds = funcs.make_folds(y, 1)
-    run = funcs.cross_validate(model, funcs.DEFAULT_PARAMS[model], X, y, X[:5], folds, 1, 3, "SMOTE")
+    run, repeats = cross_validate(model, X, y, 3, "SMOTE")
     assert run["unbalanced"]
-    assert run["held_out"].shape == (61, 3)
+    for metric in funcs.METRICS:
+        funcs.score_run(run, y, repeats, np.array(["a", "b", "c"]), metric)
 
 
 def test_f1_averages_over_more_than_two_classes():
-    assert funcs.f1([0, 1, 2], [0, 1, 2], 3) == 1
+    y = np.array([0, 1, 2])
+    assert funcs.METRICS["F1"]["score"](y, np.eye(3), y) == 1

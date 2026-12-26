@@ -32,10 +32,10 @@ def test_downloads_carry_the_id_and_target():
 
 
 def test_blend_averages_the_models():
-    one = {"held_out": np.array([[1.0, 0.0]]), "test": np.array([[0.8, 0.2]]), "unbalanced": False}
-    two = {"held_out": np.array([[0.0, 1.0]]), "test": np.array([[0.4, 0.6]]), "unbalanced": True}
+    one = {"held_out": [np.array([[1.0, 0.0]])], "test": np.array([[0.8, 0.2]]), "unbalanced": False}
+    two = {"held_out": [np.array([[0.0, 1.0]])], "test": np.array([[0.4, 0.6]]), "unbalanced": True}
     both = funcs.blend([one, two])
-    assert both["held_out"].tolist() == [[0.5, 0.5]]
+    assert both["held_out"][0].tolist() == [[0.5, 0.5]]
     assert both["test"][0] == pytest.approx([0.6, 0.4])
     assert both["unbalanced"]
 
