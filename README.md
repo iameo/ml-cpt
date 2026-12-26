@@ -37,17 +37,20 @@ Visualization included. Code snippets to see what's running under the hood, too.
 | .    | . |
 | .    | . |
 
-- Target column is automatically collected (looks for "target", "claim", "prediction", "response" as shown above; you can also pick the desired target column)
+- Target column is automatically collected (looks for "target", "claim", "prediction", "response", then for a column only the train file has; you can also pick the desired target column)
 - Retain Missing Data as you want(default is 50%) and you can also choose how to treat the missing data(default is mode)
 - Visualization
 - Selecting features to drop
-- Monotonic or/and unique data dropping (ID has been stored before this)
+- Constant and ID-like columns dropping (ID has been stored before this)
+- Rare categories grouped as "other", keeping as many of the common ones as you want (default is 20)
 - GetDummies on categorical features (drop_first is True)
 - Choose scaler (Standardization or Normalization)
-- Download your processed dataset(train, test)
+- Download your processed dataset(train, test), with the ID and target included
 - Auto dataset split (60% - Train, 30% - Validation and 10% - Test)
-- (NEW*) SMOTE, RANDOM OVER/UNDER SAMPLER FOR IMBALANCED DATASET!
-- Algorithm selection (Catboost, Knn, RandomForest and Xgboost)
+- SMOTE, RANDOM OVER/UNDER SAMPLER FOR IMBALANCED DATASET! (applied to the training rows only, after the split)
+- Algorithm selection (Catboost, Knn, RandomForest and Xgboost), or compare all four at once
+- Cutoff tuned for F1 when there are two classes
+- Nothing trains until you press TRAIN, and the results stay until you train again
 - Detailed report on prediction
 - Save Test prediction to obtain a baseline model score on your Hackathon
 

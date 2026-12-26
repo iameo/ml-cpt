@@ -265,6 +265,25 @@ def fill_missing(train, test, how):
     return train.fillna(fill), test.fillna(fill)
 
 
+#keep the most common categories, so one column cannot become a thousand dummies
+def group_rare(train, test, top):
+    """Turn every category outside the top ones of the train rows into "other".
+
+    Returns train, test and the names of the columns that changed.
+    """
+    train, test = train.copy(), test.copy()
+    grouped = []
+    for col in train.select_dtypes(include="object").columns:
+        counts = train[col].value_counts()
+        if len(counts) <= top:
+            continue
+        common = counts.index[:top]
+        train[col] = train[col].where(train[col].isin(common), "other")
+        test[col] = test[col].where(test[col].isin(common), "other")
+        grouped.append(col)
+    return train, test, grouped
+
+
 #remove features a model cannot learn from
 def remove_mono_unique(dataframe, keep=()):
     """Drop constant columns, and columns that only number or name the rows.
@@ -305,23 +324,31 @@ def feature_scaling(train, test):
     return train_scaled, test_scaled
 
 
+DEFAULT_PARAMS = {
+    "CATBOOST": {"learning_rate": 0.05, "eval_metric": "Accuracy"},
+    "KNN": {"K": 5},
+    "RANDOMFOREST": {"max_depth": 10, "n_jobs": -1},
+    "XGBOOST": {"max_depth": 4, "n_jobs": -1},
+}
+
+
 #set parameter
 def model_parameter(classifier, n_classes=2):
     param = dict()
     if classifier == "CATBOOST":
-        lr = st.sidebar.slider('LEARNING_RATE', 0.01, 1.0, step=0.1)
+        lr = st.sidebar.slider('LEARNING_RATE', 0.01, 1.0, DEFAULT_PARAMS[classifier]['learning_rate'], step=0.01)
         eval_metric = st.sidebar.selectbox("EVAL_METRIC", ["F1", "AUC"] if n_classes == 2 else ["TotalF1", "Accuracy"])
         param["eval_metric"] = eval_metric
         param['learning_rate'] = lr
     if classifier == "KNN":
-        K = st.sidebar.slider('n_neighbor', 1, 10, step=1)
+        K = st.sidebar.slider('n_neighbor', 1, 50, DEFAULT_PARAMS[classifier]['K'], step=1)
         param['K'] = K
     if classifier == "RANDOMFOREST":
-        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, step=1)
+        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, DEFAULT_PARAMS[classifier]['max_depth'], step=1)
         param['n_jobs'] = -1
         param['max_depth'] = depth
     if classifier == "XGBOOST":
-        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, step=1)
+        depth = st.sidebar.slider('MAX_DEPTH', 1, 40, DEFAULT_PARAMS[classifier]['max_depth'], step=1)
         param['n_jobs'] = -1
         param['max_depth'] = depth
 
@@ -350,35 +377,62 @@ def build_model(classifier, params, seed):
     return clf
 
 
-@st.cache(suppress_st_warning=True)
-def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe, target_var_, seed, classes, balance_type="DEFAULT"):
-    X_train, X_test, y_train, y_test = train_test_split(Xtrain_file, ytrain_file, test_size=.4, random_state=seed)
-    X_test, X_val, y_test, y_val = train_test_split(X_test, y_test, test_size=.75, random_state=seed)
+def best_cutoff(y_true, probability):
+    """The probability above which calling a row class 1 gives the best F1."""
+    cutoffs = np.unique(np.quantile(probability, np.linspace(0.01, 0.99, 99)))
+    scores = [sklearn.metrics.f1_score(y_true, probability >= cutoff) for cutoff in cutoffs]
+    return float(cutoffs[int(np.argmax(scores))])
+
+
+def train_model(model, X, y, test, seed, classes, balance_type="DEFAULT", tune_cutoff=False):
+    """Train on 60% of the rows, and score on the other 40% (30% validation, 10% test).
+
+    With two classes and tune_cutoff, the cutoff is chosen on the validation rows, so
+    judge it by the test score. Returns a dict with the scores, reports and predictions.
+    """
+    #keep the class shares equal in every part, when each class has enough rows
+    def shares(labels):
+        return labels if np.bincount(labels).min() >= 10 else None
+
+    X_train, X_rest, y_train, y_rest = train_test_split(X, y, test_size=.4, random_state=seed, stratify=shares(y))
+    X_test, X_val, y_test, y_val = train_test_split(X_rest, y_rest, test_size=.75, random_state=seed, stratify=shares(y_rest))
+    sizes = [len(X_train), len(X_val), len(X_test)]
     #balance only the rows we train on; the held-out rows must stay real
     X_train, y_train = balance_out(balance_type, X_train, y_train, seed)
-    st.write("BUILDING MODEL WITH: ", model , model.get_params())
-    st.write("TRAIN-VAL-TEST SPLIT: 60%:30%:10%")
-    st.write(X_train.shape, X_val.shape, X_test.shape)
+
     #plain arrays, as XGBoost refuses column names with [, ] or <
     model.fit(X_train.to_numpy(), np.ravel(y_train))
-    # y_train_ = model.predict(X_train, y_train)
-    y_val_ = np.ravel(model.predict(X_val.to_numpy()))
-    y_test_ = np.ravel(model.predict(X_test.to_numpy()))
-    st.write("VALIDATION PARTITION REPORT")
-    accuracy_val = sklearn.metrics.classification_report(y_val, y_val_)
-    st.text(accuracy_val)
-    st.write("TEST PARTITION REPORT")
-    accuracy_test = sklearn.metrics.classification_report(y_test, y_test_)
-    st.text(accuracy_test)
-    train_ = 0 #fix
-    val_ = (y_val, y_val_)
-    test_ = (y_test, y_test_)
-    predicted = np.ravel(model.predict(test_file.to_numpy())).astype(int)
-    test_dataframe = test_dataframe.copy()
-    test_dataframe[target_var_] = classes[predicted] #back to the original labels
 
-    return train_, val_, test_, test_dataframe
+    cutoff = None
+    if tune_cutoff and len(classes) == 2:
+        cutoff = best_cutoff(y_val, model.predict_proba(X_val.to_numpy())[:, 1])
 
+    def predict(rows):
+        if cutoff is not None:
+            return (model.predict_proba(rows.to_numpy())[:, 1] >= cutoff).astype(int)
+        return np.ravel(model.predict(rows.to_numpy())).astype(int)
+
+    result = {"sizes": sizes, "cutoff": cutoff, "predictions": classes[predict(test)]}
+    names = [str(label) for label in classes]
+    for part, rows, truth in [("validation", X_val, y_val), ("test", X_test, y_test)]:
+        guess = predict(rows)
+        result[part] = {
+            "truth": np.asarray(truth),
+            "accuracy": sklearn.metrics.accuracy_score(truth, guess),
+            "f1": f1(truth, guess, len(classes)),
+            "report": sklearn.metrics.classification_report(truth, guess, labels=range(len(classes)), target_names=names, zero_division=0),
+        }
+    return result
+
+
+#put the ID and target back next to the cleaned features
+def with_id_and_target(features, id_name=None, ids=None, target_name=None, labels=None):
+    out = features.reset_index(drop=True)
+    if ids is not None:
+        out.insert(0, id_name, np.asarray(ids))
+    if labels is not None:
+        out[target_name] = labels
+    return out
 
 
 BALANCE_OPTS = ["DEFAULT", "SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"]

@@ -4,7 +4,6 @@ import io
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.neighbors import KNeighborsClassifier
 
 import funcs
 
@@ -61,11 +60,11 @@ def test_every_model_predicts_the_original_labels(model, labels):
     rng = np.random.RandomState(0)
     X = pd.DataFrame(rng.randn(150, 2), columns=["size_<10", "b"])
     y, classes = funcs.encode_target(pd.Series(rng.choice(labels, 150)))
-    params = {"learning_rate": 0.5, "eval_metric": "F1" if len(labels) == 2 else "TotalF1", "K": 3, "max_depth": 3, "n_jobs": 1}
-    clf = funcs.build_model(model, params, 1)
-    _, val, _, predictions = funcs.initialize_model(clf, X, y, X[:10], pd.DataFrame({"id": range(10)}), "claim", 1, classes)
-    assert set(predictions["claim"]) <= set(labels)
-    assert 0 <= funcs.f1(val[0], val[1], len(classes)) <= 1
+    clf = funcs.build_model(model, funcs.DEFAULT_PARAMS[model], 1)
+    result = funcs.train_model(clf, X, y, X[:10], 1, classes, tune_cutoff=True)
+    assert set(result["predictions"]) <= set(labels)
+    assert 0 <= result["test"]["f1"] <= 1
+    assert (result["cutoff"] is None) == (len(labels) == 3)
 
 
 def test_f1_averages_over_more_than_two_classes():

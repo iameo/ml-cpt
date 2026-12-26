@@ -12,16 +12,13 @@ import seaborn as sns
 # import altair as alt
 
 
-import sklearn
-import sys
-
-import datetime
 
 
 from funcs import (get_content, reduce_mem_usage, date_catcher, date_parser_v1, check_relationship, remove_features,\
-     remove_mono_unique, download_csv, model_parameter, build_model, initialize_model, download_csv, feature_scaling,\
+     remove_mono_unique, download_csv, model_parameter, build_model, train_model, feature_scaling,\
          balance_out, BALANCE_OPTS, lower_text, parse_date_column, fill_missing,\
-             MARKER, read_table, guess_target, encode_target, f1)
+             MARKER, read_table, guess_target, encode_target, group_rare,\
+                 with_id_and_target, DEFAULT_PARAMS)
 
 from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns
 
@@ -32,6 +29,7 @@ plt.rcParams.update({'figure.max_open_warning':0})
 sns.set_theme(style="darkgrid")
 
 
+COMPARE = 'COMPARE ALL'
 MODELS = ['CATBOOST', 'KNN', 'RANDOMFOREST', 'XGBOOST']
 SCALER = ["STANDARDSCALER", "MIN-MAX SCALER"]
 
@@ -53,6 +51,62 @@ def on_completion():
         return celebratories[1] #ballons
 
 
+
+
+def train_all(names, params, X, y, test, seed, classes, balance_type, tune_cutoff):
+    """Train each named model. Returns the results by name, best validation F1 first."""
+    results = {}
+    for name in names:
+        with st.spinner(f"TRAINING {name}....."):
+            try:
+                results[name] = train_model(build_model(name, params[name], seed), X, y, test, seed, classes, balance_type, tune_cutoff)
+                results[name]["params"] = params[name]
+            except Exception as e:
+                st.error(f"{name} FAILED TO COMPLETE: {e}")
+    return dict(sorted(results.items(), key=lambda item: item[1]["validation"]["f1"], reverse=True))
+
+
+def show_results(run):
+    """Show a finished run, kept in the session so that it stays on screen."""
+    results, test_id, target_col = run["results"], run["test_id"], run["target_col"]
+    f1_name = "F1" if run["n_classes"] == 2 else "F1 (class average)"
+
+    name = list(results)[0]
+    if len(results) > 1:
+        st.subheader("MODEL COMPARISON")
+        st.table(pd.DataFrame([{
+            "model": model,
+            f"validation {f1_name} (%)": f"{result['validation']['f1']*100:.1f}",
+            f"test {f1_name} (%)": f"{result['test']['f1']*100:.1f}",
+            "test accuracy (%)": f"{result['test']['accuracy']*100:.1f}",
+        } for model, result in results.items()]).set_index("model"))
+        st.write(f"{name} HAS THE BEST VALIDATION F1. PICK ANOTHER TO SEE ITS REPORT AND PREDICTIONS.")
+        name = st.selectbox("SHOW RESULTS FOR: ", list(results))
+
+    result = results[name]
+    st.write("MODEL: ", name, result["params"])
+    st.write("TRAIN-VAL-TEST SPLIT (60%:30%:10%): ", " : ".join(str(size) for size in result["sizes"]))
+    if result["cutoff"] is not None:
+        st.write(f"CUTOFF: a row is called {run['positive']} when its probability is at least {result['cutoff']:.2f}. \
+It was picked on the validation rows, so the test score is the fairer one.")
+    for part in ["validation", "test"]:
+        st.write(f"{part.upper()} PARTITION REPORT")
+        st.text(result[part]["report"])
+        st.write(f"{part.upper()} Accuracy: ", np.round(result[part]["accuracy"]*100, 1), '(%)')
+        st.write(f"{part.upper()} {f1_name}: ", np.round(result[part]["f1"]*100, 1), '(%)')
+
+    test_resp = test_id.copy()
+    test_resp[target_col] = result["predictions"]
+    st.write(test_resp.head(1000))
+    st.write(test_resp.shape)
+    st.markdown(download_csv(test_resp, "MLCPT_TEST_PRED.csv", info="DOWNLOAD TEST PREDICTION FILE"), unsafe_allow_html=True)
+    st.write("PREDICTIONS COMPLETE!")
+    st.write(f'{test_resp[target_col].nunique()} classes observed. {test_resp.shape}')
+
+    target_cp, ax = plt.subplots()
+    sns.countplot(data=test_resp, x=target_col)
+    st.pyplot(target_cp)
+    plot_target()
 
 
 def main():
@@ -157,6 +211,8 @@ def main():
             except ValueError as e:
                 st.error(str(e))
                 st.stop()
+            train_labels = classes[codes]
+            train_ids = train.loc[df.index[is_train], id_] if id_ in train_cols else None
             encoded = np.full(len(df), -1)
             encoded[is_train] = codes
             df[target_col] = encoded
@@ -311,9 +367,18 @@ df.select_dtypes(include=['object'])
                 st.error("NO FEATURES LEFT TO LEARN FROM.")
                 st.stop()
 
+            is_train = (new_df[MARKER] == "train").to_numpy()
+            features = new_df.drop(columns=NOT_DUMMY)
+            most_categories = features[is_train].select_dtypes(include="object").nunique().max()
+            if most_categories > 5:
+                top = st.slider("KEEP THIS MANY OF THE MOST COMMON CATEGORIES PER COLUMN", 5, 100, 20, 5)
+                rare_train, rare_test, grouped = group_rare(features[is_train], features[~is_train], top)
+                features = pd.concat([rare_train, rare_test], axis=0)
+                if grouped:
+                    st.write("RARE CATEGORIES GROUPED AS 'other' IN: ", ", ".join(grouped))
+
             with st.spinner('Getting dummies....'):
-                exclude_cols = [col for col in new_df.columns if col not in NOT_DUMMY]
-                dum_df = pd.get_dummies(new_df[exclude_cols], drop_first=True)
+                dum_df = pd.get_dummies(features, drop_first=True)
 
             dum_df[MARKER] = new_df[MARKER].copy()
             dum_df[target_col] = new_df[target_col].copy()
@@ -336,15 +401,17 @@ df.select_dtypes(include=['object'])
             
             st.subheader("Train Data")
             
-            st.dataframe(train_scaled.head(200))
-            st.write(train_scaled.shape)
-            st.markdown(download_csv(train_scaled, "cpt_train.csv", info="DOWNLOAD TRAIN FILE"), unsafe_allow_html=True)
+            train_out = with_id_and_target(train_scaled, id_, train_ids, target_col, train_labels)
+            st.dataframe(train_out.head(200))
+            st.write(train_out.shape)
+            st.markdown(download_csv(train_out, "cpt_train.csv", info="DOWNLOAD TRAIN FILE"), unsafe_allow_html=True)
             
             st.subheader("Test Data")
             
-            st.dataframe(test_scaled.head(200))
-            st.write(test_scaled.shape)
-            st.markdown(download_csv(test_scaled, "cpt_test.csv", info="DOWNLOAD TEST FILE"), unsafe_allow_html=True)
+            test_out = with_id_and_target(test_scaled, id_, test_id[id_])
+            st.dataframe(test_out.head(200))
+            st.write(test_out.shape)
+            st.markdown(download_csv(test_out, "cpt_test.csv", info="DOWNLOAD TEST FILE"), unsafe_allow_html=True)
 
             #downsample/upsample
             # _train = _target = None
@@ -356,7 +423,8 @@ df.select_dtypes(include=['object'])
             st.write("CLASSES IN THE TRAIN DATA: ", ", ".join(f"{classes[code]} ({share}%)" for code, share in shares.items()))
             if balance_type != "DEFAULT":
                 #for download only: the model balances its own training rows, after the split
-                balanced, _ = balance_out(balance_type, train_scaled, dum_train_y["target"], seed)
+                balanced, balanced_y = balance_out(balance_type, train_scaled, dum_train_y["target"], seed)
+                balanced = with_id_and_target(balanced, target_name=target_col, labels=classes[balanced_y])
                 st.subheader("Train Data (BALANCED)")
                 
                 st.dataframe(balanced.head(50))
@@ -365,43 +433,38 @@ df.select_dtypes(include=['object'])
 
             st.header('TRAINING/TESTING SECTION')
 
-            model = st.sidebar.selectbox('Select Algorithm: ', MODELS)
-            
+            model = st.sidebar.selectbox('Select Algorithm: ', [COMPARE] + MODELS)
             
             #algorithm selection and hyperparameter tuning
-            params = model_parameter(model, unique_class)
-            model_ = build_model(model, params, seed)
-
-
-            _, val_, test_, test_resp = initialize_model(model=model_, Xtrain_file=train_scaled, ytrain_file=dum_train_y["target"], \
-                                                        test_file=test_scaled, test_dataframe=test_id, target_var_=target_col, seed=seed, classes=classes, balance_type=balance_type)
-
-            if test_resp is not None:
-                # st.write("Train Accuracy (on train data: ", sklearn.metrics.accuracy_score(train_[0], train_[1]))
-                st.write("VALIDATION Accuracy (on train data): ", np.round(sklearn.metrics.accuracy_score(val_[0], val_[1])*100, 1), '(%)')
-                st.write("TEST Accuracy (on train data): ", np.round(sklearn.metrics.accuracy_score(test_[0], test_[1])*100, 1), '(%)')
-
-                st.write("TEST F1 SCORE (on train data): ", np.round(f1(test_[0], test_[1], unique_class)*100, 1), '(%)')
-
-                st.write(test_resp.head(1000))
-                st.write(test_resp.shape)
-                st.write("")
-                st.markdown(download_csv(test_resp, "MLCPT_TEST_PRED.csv", info="DOWNLOAD TEST PREDICTION FILE"), unsafe_allow_html=True)
-                st.write("PREDICTIONS COMPLETE!")
-                target_count = len(set(test_resp[target_col]))
-                st.write(f'{target_count} classes observed. {test_resp.shape}')
-
-                with st.spinner('Prediction Data'):
-                    target_cp, ax = plt.subplots()
-                    sns.countplot(data=test_resp, x=target_col)
-                    st.pyplot(target_cp)
-                plot_target()
-
-                celebratory_type = on_completion() 
-                celebratory_type()
-                
+            if model == COMPARE:
+                params = {name: DEFAULT_PARAMS[name] for name in MODELS}
             else:
-                st.error("YOUR MODEL FAILED TO COMPLETE")
+                params = {model: model_parameter(model, unique_class)}
+            tune_cutoff = unique_class == 2 and st.checkbox("TUNE THE CUTOFF FOR F1 (instead of calling a class at 50%)", value=True)
+
+            #one training run belongs to these files, columns and settings
+            data_key = (train_df.name, train_df.size, test_df.name, test_df.size, target_col, id_)
+            settings_key = (int(pd.util.hash_pandas_object(train_out).sum()), int(pd.util.hash_pandas_object(test_out).sum()),\
+                            seed, balance_type, tune_cutoff, str(params))
+
+            if st.button("TRAIN"):
+                results = train_all(list(params), params, train_scaled, dum_train_y["target"], test_scaled, seed, classes, balance_type, tune_cutoff)
+                if results:
+                    st.session_state["run"] = {
+                        "data_key": data_key, "settings_key": settings_key, "results": results, "test_id": test_id,
+                        "target_col": target_col, "n_classes": unique_class, "positive": classes[-1],
+                    }
+                    on_completion()()
+                else:
+                    st.session_state.pop("run", None)
+
+            run = st.session_state.get("run")
+            if run is None or run["data_key"] != data_key:
+                st.write("PRESS TRAIN WHEN YOU ARE HAPPY WITH THE DATA ABOVE.")
+            else:
+                if run["settings_key"] != settings_key:
+                    st.warning("YOU CHANGED SOMETHING AFTER THIS RUN. PRESS TRAIN AGAIN TO UPDATE THE RESULTS.")
+                show_results(run)
             
 
         elif train_df:
