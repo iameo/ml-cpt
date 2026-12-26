@@ -22,12 +22,74 @@ from imblearn.over_sampling import SMOTE, RandomOverSampler
 from imblearn.under_sampling import RandomUnderSampler
 
 import sklearn
+import sklearn.metrics
 import sys
 
 import datetime
 import base64
 import urllib
  
+
+#tells train rows from test rows while the two files are cleaned together
+MARKER = "mlcpt_marker"
+
+TARGET_NAMES = ["target", "claim", "prediction", "response"]
+MAX_CLASSES = 50
+
+
+#load a csv or excel file
+def read_table(file):
+    """Read an uploaded file. Raises ValueError if it cannot be read or holds no rows."""
+    try:
+        if str(getattr(file, "name", "")).lower().endswith(".xlsx"):
+            table = pd.read_excel(file, engine="openpyxl")
+        else:
+            try:
+                table = pd.read_csv(file)
+            except UnicodeDecodeError: #ex: a csv saved by an older Excel
+                file.seek(0)
+                table = pd.read_csv(file, encoding="latin-1")
+    except Exception as e:
+        raise ValueError(f"COULD NOT READ {getattr(file, 'name', 'THE FILE')}: {e}")
+    if table.empty:
+        raise ValueError(f"{getattr(file, 'name', 'THE FILE')} HAS NO ROWS.")
+    table.columns = [str(col).lower() for col in table.columns]
+    return table.loc[:, ~table.columns.duplicated()]
+
+
+def guess_target(train_cols, test_cols):
+    """Prefer a well known name, then the last column that only the train file has."""
+    for name in TARGET_NAMES:
+        if name in train_cols:
+            return name
+    only_train = [col for col in train_cols if col not in test_cols]
+    return only_train[-1] if only_train else train_cols[-1]
+
+
+def encode_target(target):
+    """Turn class labels, text or numbers, into 0, 1, 2...
+
+    Returns (codes, classes), where classes[code] is the original label.
+    Raises ValueError if the column does not look like classes.
+    """
+    if pd.api.types.is_numeric_dtype(target) and not pd.api.types.is_bool_dtype(target):
+        if not (target == target.round()).all():
+            raise ValueError("THE TARGET HOLDS FRACTIONS, SO IT IS NOT A SET OF CLASSES. ONLY CLASSIFICATION IS SUPPORTED.")
+        target = target.astype(np.int64)
+    elif target.map(type).nunique() > 1: #ex: numbers and text in one column
+        target = target.astype(str)
+    classes, codes = np.unique(target.to_numpy(), return_inverse=True)
+    if len(classes) < 2:
+        raise ValueError("THE TARGET HAS FEWER THAN TWO CLASSES.")
+    if len(classes) > MAX_CLASSES:
+        raise ValueError(f"THE TARGET HAS {len(classes)} DIFFERENT VALUES, SO IT DOES NOT LOOK LIKE CLASSES. ONLY CLASSIFICATION IS SUPPORTED.")
+    return pd.Series(codes, index=target.index), classes
+
+
+#f1 for the second class if there are two, or the average over all classes
+def f1(y_true, y_pred, n_classes):
+    return sklearn.metrics.f1_score(y_true, y_pred, average="binary" if n_classes == 2 else "macro")
+
 
 #adapted from kaggle(@arjanso)
 def reduce_mem_usage(props):
@@ -167,7 +229,7 @@ def check_relationship(cols, target, dataframe):
     for feat in cols[:20]:
         feat_target_plot, r_ax = plt.subplots()
         #do not plot target against target or IDs against target(too many unique values)
-        if feat.lower() == target.lower() or "id" in feat.lower() or feat == "marker" or len(set(dataframe[feat])) >= int(n/4) or dataframe[feat].is_unique or dataframe[feat].is_monotonic:
+        if feat.lower() == target.lower() or "id" in feat.lower() or feat == MARKER or len(set(dataframe[feat])) >= int(n/4) or dataframe[feat].is_unique or dataframe[feat].is_monotonic:
             continue
         else:
             try:
@@ -244,11 +306,11 @@ def feature_scaling(train, test):
 
 
 #set parameter
-def model_parameter(classifier):
+def model_parameter(classifier, n_classes=2):
     param = dict()
     if classifier == "CATBOOST":
         lr = st.sidebar.slider('LEARNING_RATE', 0.01, 1.0, step=0.1)
-        eval_metric = st.sidebar.selectbox("EVAL_METRIC", ["F1", "AUC"])
+        eval_metric = st.sidebar.selectbox("EVAL_METRIC", ["F1", "AUC"] if n_classes == 2 else ["TotalF1", "Accuracy"])
         param["eval_metric"] = eval_metric
         param['learning_rate'] = lr
     if classifier == "KNN":
@@ -289,7 +351,7 @@ def build_model(classifier, params, seed):
 
 
 @st.cache(suppress_st_warning=True)
-def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe, target_var_, seed, balance_type="DEFAULT"):
+def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe, target_var_, seed, classes, balance_type="DEFAULT"):
     X_train, X_test, y_train, y_test = train_test_split(Xtrain_file, ytrain_file, test_size=.4, random_state=seed)
     X_test, X_val, y_test, y_val = train_test_split(X_test, y_test, test_size=.75, random_state=seed)
     #balance only the rows we train on; the held-out rows must stay real
@@ -297,10 +359,11 @@ def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe,
     st.write("BUILDING MODEL WITH: ", model , model.get_params())
     st.write("TRAIN-VAL-TEST SPLIT: 60%:30%:10%")
     st.write(X_train.shape, X_val.shape, X_test.shape)
-    model.fit(X_train, y_train)
+    #plain arrays, as XGBoost refuses column names with [, ] or <
+    model.fit(X_train.to_numpy(), np.ravel(y_train))
     # y_train_ = model.predict(X_train, y_train)
-    y_val_ = model.predict(X_val)
-    y_test_ = model.predict(X_test)
+    y_val_ = np.ravel(model.predict(X_val.to_numpy()))
+    y_test_ = np.ravel(model.predict(X_test.to_numpy()))
     st.write("VALIDATION PARTITION REPORT")
     accuracy_val = sklearn.metrics.classification_report(y_val, y_val_)
     st.text(accuracy_val)
@@ -310,7 +373,9 @@ def initialize_model(model, Xtrain_file, ytrain_file, test_file, test_dataframe,
     train_ = 0 #fix
     val_ = (y_val, y_val_)
     test_ = (y_test, y_test_)
-    test_dataframe[target_var_] =  model.predict(test_file)
+    predicted = np.ravel(model.predict(test_file.to_numpy())).astype(int)
+    test_dataframe = test_dataframe.copy()
+    test_dataframe[target_var_] = classes[predicted] #back to the original labels
 
     return train_, val_, test_, test_dataframe
 

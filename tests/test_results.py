@@ -93,7 +93,7 @@ def test_held_out_rows_are_never_balanced():
 
     def held_out(balance_type):
         _, val, test, _ = funcs.initialize_model(
-            KNeighborsClassifier(), X, y, X[:5].copy(), pd.DataFrame({"id": range(5)}), "claim", 1, balance_type)
+            KNeighborsClassifier(), X, y, X[:5].copy(), pd.DataFrame({"id": range(5)}), "claim", 1, np.array([0, 1]), balance_type)
         return list(val[0]), list(test[0])
 
     plain = held_out("DEFAULT")
