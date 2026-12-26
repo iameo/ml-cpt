@@ -221,7 +221,7 @@ predicted by models that never saw it. The test file is then predicted by models
         show_groups(groups, result, run["n_classes"], run["positive"])
 
     st.subheader("PREDICTIONS")
-    test_resp = make_submission(run["test_id"], target_col, result, metric, run["classes"])
+    test_resp = make_submission(run["test_id"], run["target_name"], result, metric, run["classes"])
     if METRICS[metric]["on"] == "probabilities":
         st.write(f"{metric} IS MARKED ON PROBABILITIES, SO THE FILE HOLDS " +\
                  (f"THE PROBABILITY OF {run['positive']}." if run["n_classes"] == 2 else "ONE PROBABILITY PER CLASS."))
@@ -273,6 +273,7 @@ def main():
             #train, test data loading...
             try:
                 train, test = read_table(train_df), read_table(test_df)
+                train_names, test_names = train.attrs.pop("names"), test.attrs.pop("names")
             except ValueError as e:
                 st.error(str(e))
                 st.stop()
@@ -693,7 +694,9 @@ df.select_dtypes(include=['object', 'string'])
                                              (split_kind, split_values), repeats, sources, seed, classes, balance_type, metric, tune_cutoff, limits)
                 if results:
                     st.session_state["run"] = {
-                        "data_key": data_key, "settings_key": settings_key, "results": results, "test_id": test_id,
+                        "data_key": data_key, "settings_key": settings_key, "results": results,
+                        #named as in the uploaded files, or the competition may refuse the submission
+                        "test_id": test_id.rename(columns=test_names), "target_name": train_names[target_col],
                         "target_col": target_col, "n_classes": unique_class, "positive": None if regression else classes[-1],
                         "groups": group_columns(full[1][0]), "metric": metric, "baseline": nothing, "classes": classes,
                         "split_text": split_text, "repeats": repeats, "n_rows": len(train_rows),

@@ -133,6 +133,20 @@ def test_predictions_stay_in_the_range():
         assert result["predictions"].min() >= 0.45 and result["predictions"].max() <= 0.55
 
 
+def test_submission_keeps_the_original_names(monkeypatch):
+    import funcs
+    files = []
+    real = funcs.make_submission
+    monkeypatch.setattr(funcs, "make_submission", lambda *args: files.append(real(*args)) or files[-1])
+    train = make_data(200, 1, ["No", "Yes"]).rename(columns={"id": "ID", "sold": "Sold", "income": "Income"})
+    test = make_data(50, 2).rename(columns={"id": "ID", "income": "Income"})
+    app = press_train(set_repeats(start(to_csv(train), to_csv(test)), 1))
+    assert_clean(app)
+    assert list(files[-1].columns) == ["ID", "Sold"]
+    assert set(files[-1]["Sold"]) <= {"No", "Yes"}
+    assert files[-1]["ID"].tolist() == test["ID"].tolist()
+
+
 def test_split_by_area():
     rng = np.random.RandomState(0)
     train = make_amounts(300, 1).assign(x=rng.rand(300), y=rng.rand(300), city=rng.choice(["a", "b"], 300))

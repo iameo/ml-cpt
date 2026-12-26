@@ -56,8 +56,12 @@ def read_table(file):
         raise ValueError(f"COULD NOT READ {getattr(file, 'name', 'THE FILE')}: {e}")
     if table.empty:
         raise ValueError(f"{getattr(file, 'name', 'THE FILE')} HAS NO ROWS.")
-    table.columns = [str(col).lower() for col in table.columns]
-    return table.loc[:, ~table.columns.duplicated()]
+    names = [str(col) for col in table.columns]
+    table.columns = [name.lower() for name in names]
+    table = table.loc[:, ~table.columns.duplicated()]
+    #the submission file needs the names as they were. If two differ only in case, the first is the one kept
+    table.attrs["names"] = {name.lower(): name for name in reversed(names)}
+    return table
 
 
 def guess_target(train_cols, test_cols):
