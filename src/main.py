@@ -13,15 +13,17 @@ import seaborn as sns
 
 
 
-from funcs import (get_content, reduce_mem_usage, date_catcher, date_parser_v1, check_relationship, remove_features,\
-     remove_mono_unique, download_csv, model_parameter, feature_scaling,\
+from funcs import (get_content, reduce_mem_usage, date_catcher, coordinate_catcher, date_parser_v1, check_relationship, remove_features,\
+     remove_mono_unique, download_csv, model_parameter, \
          balance_out, BALANCE_OPTS, lower_text, parse_date_column, fill_missing,\
              MARKER, read_table, guess_target, encode_target, group_rare,\
                  with_id_and_target, DEFAULT_PARAMS, TEXT, is_text, show_plot,\
-                     BLEND, BLEND_OF, dummy_sources, make_folds, cross_validate, blend, score_run,\
-                         column_importance, group_columns, scores_by_group, biggest_gap)
+                     BLEND, BLEND_OF, dummy_sources, make_splits, cross_validate, blend, score_run,\
+                         column_importance, group_columns, scores_by_group, biggest_gap,\
+                             METRICS, SCALER, SPLITS, prepare, suggest_split, baseline, show_score, give_or_take,\
+                                 clearly_different, make_submission, uses_text)
 
-from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns
+from raw_code import df_head, df_shape, plot_target, heatmap_code, heatmap_sns, split_code
 
 
 
@@ -31,7 +33,6 @@ sns.set_theme(style="darkgrid")
 
 COMPARE = 'COMPARE ALL'
 MODELS = ['CATBOOST', 'KNN', 'LIGHTGBM', 'RANDOMFOREST', 'XGBOOST']
-SCALER = ["STANDARDSCALER", "MIN-MAX SCALER"]
 
 def date_month():
     from datetime import datetime
@@ -53,21 +54,28 @@ def on_completion():
 
 
 
-def train_all(params, X, X_text, y, test, test_text, sources, seed, classes, balance_type, tune_cutoff):
-    """Cross validate each model in params. Returns the results by name, best F1 first.
+def train_all(params, raw_train, raw_test, full, how_to_prepare, y, split, repeats, sources, seed, classes, balance_type, metric, tune_cutoff):
+    """Cross validate each model in params on the same folds. Returns the results by name, best first, and the baseline.
 
-    X holds dummies. X_text holds the same rows with text columns as they are, for CatBoost.
+    raw_train and raw_test still have their gaps: each fold is filled, encoded and scaled from its own train rows.
     """
-    folds = make_folds(y, seed)
+    kind, values = split
+    rounds = []
+    with st.spinner("PREPARING THE FOLDS....."):
+        for number in range(repeats):
+            splits = make_splits(y, kind, values, seed + number)
+            if kind == "BY DATE" and rounds:
+                data = rounds[0]["data"] #the past does not change with the seed
+            else:
+                data = [prepare(raw_train.iloc[train], raw_train.iloc[held], **how_to_prepare) for train, held in splits]
+            rounds.append({"seed": seed + number, "splits": splits, "data": data})
+
     runs, results = {}, {}
     for name in params:
         with st.spinner(f"TRAINING {name}....."):
-            #SMOTE mixes rows, which only works on numbers
-            as_text = name == "CATBOOST" and balance_type != "SMOTE"
-            rows, test_rows = (X_text, test_text) if as_text else (X, test)
             try:
-                runs[name] = cross_validate(name, params[name], rows, y, test_rows, folds, seed, len(classes), balance_type)
-                results[name] = score_run(runs[name], y, folds, classes, tune_cutoff)
+                runs[name] = cross_validate(name, params[name], y, rounds, full, len(classes), balance_type)
+                results[name] = score_run(runs[name], y, rounds, classes, metric, tune_cutoff)
             except Exception as e:
                 st.error(f"{name} FAILED TO COMPLETE: {e}")
                 continue
@@ -75,16 +83,25 @@ def train_all(params, X, X_text, y, test, test_text, sources, seed, classes, bal
             results[name]["importance"] = None
             if name != "KNN": #SHAP is quick for trees only
                 try:
+                    rows = full[int(uses_text(name, balance_type))][0]
                     results[name]["importance"] = column_importance(runs[name]["model"], rows, sources, seed)
                 except Exception as e:
                     st.warning(f"COULD NOT EXPLAIN {name}: {e}")
 
     if all(name in results for name in BLEND_OF):
-        results[BLEND] = score_run(blend([runs[name] for name in BLEND_OF]), y, folds, classes, tune_cutoff)
+        results[BLEND] = score_run(blend([runs[name] for name in BLEND_OF]), y, rounds, classes, metric, tune_cutoff)
         results[BLEND]["params"] = {"average of": BLEND_OF}
         shares = [results[name]["importance"] for name in BLEND_OF if results[name]["importance"] is not None]
         results[BLEND]["importance"] = pd.concat(shares, axis=1).mean(axis=1).sort_values(ascending=False) if shares else None
-    return dict(sorted(results.items(), key=lambda item: item[1]["f1"], reverse=True))
+
+    nothing = score_run(baseline(y, rounds, len(raw_test), len(classes)), y, rounds, classes, metric, tune_cutoff)
+    sign = 1 if METRICS[metric]["lower_is_better"] else -1
+    results = dict(sorted(results.items(), key=lambda item: np.nan_to_num(sign * item[1]["score"], nan=np.inf)))
+    best = next(iter(results.values()), None)
+    for result in [*results.values(), nothing]:
+        result["give_or_take"] = give_or_take(result["by_fold"], rounds)
+        result["worse_than_best"] = result is not best and clearly_different(best, result, rounds) if best else False
+    return results, nothing
 
 
 def show_importance(importance):
@@ -120,48 +137,58 @@ def show_groups(groups, result, n_classes, positive):
 
 def show_results(run):
     """Show a finished run, kept in the session so that it stays on screen."""
-    results, test_id, target_col = run["results"], run["test_id"], run["target_col"]
-    f1_name = "F1" if run["n_classes"] == 2 else "F1 (class average)"
+    results, target_col, metric, nothing = run["results"], run["target_col"], run["metric"], run["baseline"]
+    unit = "" if metric == "LOG LOSS" else " (%)"
+    metric_name = metric + (", class average" if run["n_classes"] > 2 and metric in ["F1", "AUC"] else "") + unit
+    if METRICS[metric]["lower_is_better"]:
+        metric_name += ", lower is better"
+
+    def table_row(result, verdict):
+        return {metric_name: show_score(metric, result["score"]), "give or take": show_score(metric, result["give_or_take"]), "against the best": verdict}
 
     name = list(results)[0]
+    st.subheader("MODEL COMPARISON")
+    table = {model: table_row(result, "worse" if result["worse_than_best"] else "too close to call") for model, result in results.items()}
+    table[name]["against the best"] = "best"
+    table["NO MODEL"] = table_row(nothing, "worse" if nothing["worse_than_best"] else "too close to call")
+    st.table(pd.DataFrame(table).T)
+    st.write("NO MODEL ignores every column and answers with the class shares. 'too close to call' means the gap could be luck.")
+    if not nothing["worse_than_best"]:
+        st.warning("THE BEST MODEL IS NOT CLEARLY BETTER THAN USING NO MODEL. LOOK FOR BETTER FEATURES BEFORE YOU TRUST IT.")
     if len(results) > 1:
-        st.subheader("MODEL COMPARISON")
-        st.table(pd.DataFrame([{
-            "model": model,
-            f"{f1_name} (%)": f"{result['f1']*100:.1f}",
-            "lowest and highest fold (%)": f"{min(result['f1_by_fold'])*100:.1f} to {max(result['f1_by_fold'])*100:.1f}",
-            "accuracy (%)": f"{result['accuracy']*100:.1f}",
-        } for model, result in results.items()]).set_index("model"))
-        st.write(f"{name} HAS THE BEST F1. GAPS SMALLER THAN THE SPREAD BETWEEN FOLDS MAY BE LUCK. PICK ANOTHER MODEL TO SEE ITS REPORT AND PREDICTIONS.")
         name = st.selectbox("SHOW RESULTS FOR: ", list(results))
 
     result = results[name]
     st.write("MODEL: ", name, result["params"])
-    st.write(f"SCORED WITH {len(result['f1_by_fold'])}-FOLD CROSS VALIDATION: each of the {len(result['truth'])} train rows is \
-predicted by a model that never saw it. The test file is then predicted by a model trained on every row.")
+    st.write(f"SCORED ON {len(result['truth'])} OF {run['n_rows']} TRAIN ROWS, {run['split_text']}, {run['repeats']} TIME(S): each of them is \
+predicted by models that never saw it. The test file is then predicted by models trained on every row.")
     if result["unbalanced"]:
         st.warning("A CLASS HAD TOO FEW ROWS TO BALANCE, SO SOME MODELS WERE TRAINED ON THE DATA AS IT IS.")
     if result["cutoff"] is not None:
-        st.write(f"CUTOFF: a row is called {run['positive']} when its probability is at least {result['cutoff']:.2f}.")
+        if result["cutoff"] > 1:
+            st.write(f"CUTOFF: calling no row {run['positive']} gives the best {metric}.")
+        else:
+            st.write(f"CUTOFF: a row is called {run['positive']} when its probability is at least {result['cutoff']:.2f}, which gives the best {metric}.")
+    st.write(f"{metric_name}: ", show_score(metric, result["score"]))
     st.write("CROSS VALIDATION REPORT")
     st.code(result["report"], language=None)
-    st.write("Accuracy: ", np.round(result["accuracy"]*100, 1), '(%)')
-    st.write(f"{f1_name}: ", np.round(result["f1"]*100, 1), '(%)')
 
     show_importance(result["importance"])
-    show_groups(run["groups"], result, run["n_classes"], run["positive"])
+    show_groups(run["groups"].iloc[result["rows"]].reset_index(drop=True), result, run["n_classes"], run["positive"])
 
     st.subheader("PREDICTIONS")
-    test_resp = test_id.copy()
-    test_resp[target_col] = result["predictions"]
+    test_resp = make_submission(run["test_id"], target_col, result, metric, run["classes"])
+    if METRICS[metric]["on"] == "probabilities":
+        st.write(f"{metric} IS MARKED ON PROBABILITIES, SO THE FILE HOLDS " +\
+                 (f"THE PROBABILITY OF {run['positive']}." if run["n_classes"] == 2 else "ONE PROBABILITY PER CLASS."))
     st.write(test_resp.head(1000))
     st.write(test_resp.shape)
     download_csv(test_resp, "MLCPT_TEST_PRED.csv", info="DOWNLOAD TEST PREDICTION FILE")
     st.write("PREDICTIONS COMPLETE!")
-    st.write(f'{test_resp[target_col].nunique()} classes observed. {test_resp.shape}')
 
     target_cp, ax = plt.subplots()
-    sns.countplot(data=test_resp, x=target_col)
+    sns.countplot(x=result["predictions"], ax=ax)
+    ax.set_xlabel(f"predicted {target_col}")
     show_plot(target_cp)
     plot_target()
 
@@ -212,6 +239,7 @@ def main():
             df = df[~(df.duplicated() & (df[MARKER] == "train"))]
             keep_cols = df.columns
             datetime_ = st.multiselect('SELECT FEATURES OF TYPE DATE: ', [col for col in df.columns if col != MARKER], date_catcher(df))
+            date_values = {} #kept to split by date later
             if datetime_:
                 parsed_cols = []
                 for col_ in datetime_:
@@ -220,6 +248,9 @@ def main():
                         order = st.selectbox(f"{col_}: WHICH COMES FIRST, DAY OR MONTH?", ["DAY", "MONTH"])
                         parsed, _ = parse_date_column(df[col_], day_first=order == "DAY")
                     df[col_] = parsed
+                    if kind is not None:
+                        in_train = df[MARKER] == "train"
+                        date_values[col_] = (parsed[in_train], parsed[~in_train])
                     if kind is None:
                         st.warning(f"{col_} DOES NOT LOOK LIKE A DATE. KEEPING IT AS IT IS.")
                     elif kind == "year":
@@ -269,7 +300,8 @@ def main():
                 st.error(str(e))
                 st.stop()
             train_labels = classes[codes]
-            train_ids = train.loc[df.index[is_train], id_] if id_ in train_cols else None
+            train_rows = df.index[is_train] #the rows of the train file that are left
+            train_ids = train.loc[train_rows, id_] if id_ in train_cols else None
             encoded = np.full(len(df), -1)
             encoded[is_train] = codes
             df[target_col] = encoded
@@ -333,6 +365,7 @@ df.select_dtypes(include=['object', 'string'])
              ''', language='python')
 
             st.dataframe(missing_df.T)
+            handle_nan = "MODE"
             if pre_miss_df.isnull().any().any(): #check for nans (True if any)
                 keep = st.slider("KEEP COLUMNS WITH MISSING DATA (%)", 0, 100, 50, 10)
             
@@ -406,6 +439,20 @@ df.select_dtypes(include=['object', 'string'])
             st.dataframe(new_df.head(50))
             st.write(new_df.shape)
 
+            #columns the model must not see, though the download and the splits still can
+            st.subheader("COLUMNS THE RULES DO NOT ALLOW")
+            left = [col for col in new_df.columns if col not in [target_col, id_, MARKER]]
+            coordinates, keep_out = coordinate_catcher(left), []
+            if coordinates:
+                st.write(f"{', '.join(coordinates)} LOOK LIKE COORDINATES. Some competitions ban them, and anything worked out from them, because a model can learn places instead of causes.")
+                if st.selectbox("DO THE RULES ALLOW COORDINATES IN THE MODEL?", ["YES, USE THEM", "NO, KEEP THEM OUT"]) == "NO, KEEP THEM OUT":
+                    keep_out = coordinates
+            not_allowed = st.multiselect("KEEP THESE COLUMNS OUT OF EVERY MODEL", left, keep_out)
+            st.write("[the app cannot tell if another column was worked out from a banned one, such as a distance or a grid cell. add those yourself]")
+            new_df = new_df.drop(columns=not_allowed)
+            if not_allowed:
+                st.write("NO MODEL WILL SEE: ", ", ".join(not_allowed), ". They stay in the train and test downloads, and can still decide which rows are held out.")
+
             #test_id = new_df[new_df[MARKER] == "test"][id_] #store ID for test dataframe
 
             #remove monotonic or unique features
@@ -426,13 +473,12 @@ df.select_dtypes(include=['object', 'string'])
 
             is_train = (new_df[MARKER] == "train").to_numpy()
             features = new_df.drop(columns=NOT_DUMMY)
-            #CatBoost reads text columns itself, rare categories included
-            text_features = features.copy()
-            for col in text_features.select_dtypes(include=TEXT).columns:
-                text_features[col] = text_features[col].fillna("missing").astype(str)
-            text_train = text_features[is_train].reset_index(drop=True)
-            text_test = text_features[~is_train].reset_index(drop=True)
+            #the same columns with their gaps, so that each fold can fill them from its own rows
+            extra = pre_miss_df[not_allowed]
+            raw = pre_miss_df[list(features.columns)].reset_index(drop=True)
+            raw_train, raw_test = raw[is_train].reset_index(drop=True), raw[~is_train].reset_index(drop=True)
 
+            top = 20
             most_categories = features[is_train].select_dtypes(include=TEXT).nunique().max()
             if most_categories > 5:
                 top = st.slider("KEEP THIS MANY OF THE MOST COMMON CATEGORIES PER COLUMN", 5, 100, 20, 5)
@@ -458,22 +504,24 @@ df.select_dtypes(include=['object', 'string'])
 
             dum_train_y = dum_df.loc[dum_df[MARKER] == "train", [target_col]].reset_index(drop=True)
             dum_train_y.columns = ["target"]
-            dum_test = dum_df[dum_df[MARKER] == "test"].drop([target_col, MARKER], axis=1)
             
             #feature scaling
+            scaler_option = st.selectbox("SCALE DATA USING: ", SCALER)
+            how_to_prepare = {"how": handle_nan, "top": top, "scaler_option": scaler_option}
             with st.spinner('Feature scaling....'):
-                train_scaled, test_scaled = feature_scaling(dum_train, dum_test)
+                full = prepare(raw_train, raw_test, **how_to_prepare)
+                train_scaled, test_scaled = full[0]
             
             st.subheader("Train Data")
             
-            train_out = with_id_and_target(train_scaled, id_, train_ids, target_col, train_labels)
+            train_out = with_id_and_target(train_scaled, id_, train_ids, target_col, train_labels, extra=extra[is_train])
             st.dataframe(train_out.head(200))
             st.write(train_out.shape)
             download_csv(train_out, "cpt_train.csv", info="DOWNLOAD TRAIN FILE")
             
             st.subheader("Test Data")
             
-            test_out = with_id_and_target(test_scaled, id_, test_id[id_])
+            test_out = with_id_and_target(test_scaled, id_, test_id[id_], extra=extra[~is_train])
             st.dataframe(test_out.head(200))
             st.write(test_out.shape)
             download_csv(test_out, "cpt_test.csv", info="DOWNLOAD TEST FILE")
@@ -505,21 +553,63 @@ df.select_dtypes(include=['object', 'string'])
                 params = {name: DEFAULT_PARAMS[name] for name in MODELS}
             else:
                 params = {model: model_parameter(model)}
-            tune_cutoff = unique_class == 2 and st.checkbox("TUNE THE CUTOFF FOR F1 (instead of calling a class at 50%)", value=True)
+
+            metric = st.selectbox("WHICH METRIC DOES THE COMPETITION USE?", list(METRICS))
+            if METRICS[metric]["on"] == "probabilities":
+                st.write(f"{metric} is marked on probabilities, so no cutoff is needed and you will submit probabilities.")
+                if metric == "LOG LOSS" and balance_type != "DEFAULT":
+                    st.warning(f"{balance_type} MAKES RARE CLASSES LOOK MORE LIKELY THAN THEY ARE, WHICH USUALLY HURTS LOG LOSS.")
+            tune_cutoff = unique_class == 2 and METRICS[metric]["on"] == "classes" and\
+                st.checkbox(f"TUNE THE CUTOFF FOR {metric} (instead of calling a class at 50%)", value=True)
+
+            #hold rows out the way the competition does, or the score will not match the leaderboard
+            dates = {col: values for col, values in date_values.items() if col != target_col}
+            dates = {col: (values[0].loc[train_rows], values[1]) for col, values in dates.items()}
+            suggested, suggested_col, reason = suggest_split(train_ids, dates)
+            st.write(f"SUGGESTED SPLIT: {suggested}, because {reason}.")
+            split_kind = st.selectbox("HOW SHOULD ROWS BE HELD OUT FOR SCORING?", SPLITS, index=SPLITS.index(suggested))
+            split_values, split_col = None, None
+            if split_kind == "BY DATE":
+                if not dates:
+                    st.error("NO DATE COLUMN TO SPLIT BY. PICK ONE UNDER 'SELECT FEATURES OF TYPE DATE' ABOVE.")
+                    st.stop()
+                split_col = st.selectbox("DATE COLUMN: ", list(dates), index=list(dates).index(suggested_col) if suggested_col in dates else 0)
+                split_values = dates[split_col][0]
+                split_text = f"TRAINING ON THE PAST AND SCORING WHAT CAME NEXT IN {split_col}"
+            elif split_kind == "BY GROUP":
+                shared = [col for col in train_cols if col != target_col and 2 <= train.loc[train_rows, col].nunique() < len(train_rows)]
+                if not shared:
+                    st.error("NO COLUMN HAS A VALUE THAT SEVERAL ROWS SHARE.")
+                    st.stop()
+                split_col = st.selectbox("GROUP COLUMN: ", shared, index=shared.index(suggested_col) if suggested_col in shared else 0)
+                split_values = train.loc[train_rows, split_col]
+                split_text = f"KEEPING ROWS WITH THE SAME {split_col} TOGETHER"
+            else:
+                split_text = "SPLIT AT RANDOM INTO FOLDS"
+            split_code(split_kind)
+            try:
+                make_splits(dum_train_y["target"], split_kind, split_values, seed)
+            except ValueError as e:
+                st.error(str(e))
+                st.stop()
+
+            #more repeats give a steadier score, but big files take a while
+            repeats = st.slider("REPEAT WITH THIS MANY SEEDS (more is slower, but steadier)", 1, 5, 3 if len(train_rows) <= 10000 else 1)
 
             #one training run belongs to these files, columns and settings
             data_key = (train_df.name, train_df.size, test_df.name, test_df.size, target_col, id_)
-            settings_key = (int(pd.util.hash_pandas_object(text_features).sum()), int(pd.util.hash_pandas_object(train_out).sum()), int(pd.util.hash_pandas_object(test_out).sum()),\
-                            seed, balance_type, tune_cutoff, str(params))
+            settings_key = (int(pd.util.hash_pandas_object(raw).sum()), int(pd.util.hash_pandas_object(train_out).sum()), int(pd.util.hash_pandas_object(test_out).sum()),\
+                            seed, balance_type, tune_cutoff, str(params), metric, split_kind, split_col, repeats, str(how_to_prepare))
 
             if st.button("TRAIN"):
-                results = train_all(params, train_scaled, text_train, dum_train_y["target"].to_numpy(), test_scaled, text_test,\
-                                    sources, seed, classes, balance_type, tune_cutoff)
+                results, nothing = train_all(params, raw_train, raw_test, full, how_to_prepare, dum_train_y["target"].to_numpy(),\
+                                             (split_kind, split_values), repeats, sources, seed, classes, balance_type, metric, tune_cutoff)
                 if results:
                     st.session_state["run"] = {
                         "data_key": data_key, "settings_key": settings_key, "results": results, "test_id": test_id,
                         "target_col": target_col, "n_classes": unique_class, "positive": classes[-1],
-                        "groups": group_columns(text_train),
+                        "groups": group_columns(full[1][0]), "metric": metric, "baseline": nothing, "classes": classes,
+                        "split_text": split_text, "repeats": repeats, "n_rows": len(train_rows),
                     }
                     on_completion()()
                 else:

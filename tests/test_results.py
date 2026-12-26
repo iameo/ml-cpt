@@ -85,30 +85,55 @@ def test_lower_text_keeps_numbers_and_missing_values():
     assert pd.isnull(out[4])
 
 
+def run_knn(X, y, balance_type="DEFAULT", seeds=(1,), **split):
+    repeats = []
+    for seed in seeds:
+        splits = funcs.make_splits(y, seed=seed, **split)
+        repeats.append({"seed": seed, "splits": splits, "data": [funcs.prepare(X.iloc[a], X.iloc[b]) for a, b in splits]})
+    run = funcs.cross_validate("KNN", {"K": 1}, y, repeats, funcs.prepare(X, X), 2, balance_type)
+    return run, repeats
+
+
 @pytest.mark.parametrize("balance_type", ["DEFAULT", "SMOTE", "RANDOM OVERSAMPLER", "RANDOM UNDERSAMPLER"])
 def test_no_row_is_predicted_by_a_model_that_saw_it(balance_type):
     #labels are random, so only a leak can score well, and one neighbour finds any leaked copy
     rng = np.random.RandomState(0)
     X = pd.DataFrame(rng.randn(600, 3), columns=list("abc"))
     y = (rng.rand(600) < 0.2).astype(int)
-    folds = funcs.make_folds(y, 1)
-    run = funcs.cross_validate("KNN", {"K": 1}, X, y, X, folds, 1, 2, balance_type)
-    result = funcs.score_run(run, y, folds, np.array([0, 1]))
+    run, repeats = run_knn(X, y, balance_type, seeds=(1, 2))
+    result = funcs.score_run(run, y, repeats, np.array([0, 1]))
     assert len(result["truth"]) == 600
-    assert result["f1"] < 0.4
+    assert len(result["by_fold"]) == 10
+    assert result["score"] < 0.4
 
 
 def test_final_model_is_trained_on_every_row():
     X = pd.DataFrame({"x": np.arange(50.0)})
     y = np.arange(50) % 2
-    folds = funcs.make_folds(y, 1)
-    run = funcs.cross_validate("KNN", {"K": 1}, X, y, X, folds, 1, 2)
+    run, _ = run_knn(X, y)
     assert (run["test"].argmax(axis=1) == y).all()
 
 
-def test_folds_keep_class_shares_and_survive_a_tiny_class():
+def test_cleaning_learns_from_the_train_rows_only():
+    train = pd.DataFrame({"size": [1.0, 1.0, 3.0, np.nan], "city": ["a", "a", "b", None]})
+    held_out = pd.DataFrame({"size": [1000.0, np.nan], "city": ["b", "z"]})
+    dummies, text = funcs.prepare(train, held_out, how="MEAN")
+    mean, spread = 5 / 3, np.std([1, 1, 3, 5 / 3])
+    assert dummies[1]["size"].tolist() == pytest.approx([(1000 - mean) / spread, 0])
+    assert text[0]["size"].tolist() == pytest.approx([1, 1, 3, mean])
+    #and changing the held-out rows changes nothing in the train rows
+    again, _ = funcs.prepare(train, held_out.assign(size=[5.0, 7.0]), how="MEAN")
+    assert again[0]["size"].tolist() == dummies[0]["size"].tolist()
+
+
+def test_a_column_that_is_empty_in_one_fold_is_filled():
+    train = pd.DataFrame({"size": [np.nan, np.nan], "x": [1.0, 2.0]})
+    dummies, _ = funcs.prepare(train, pd.DataFrame({"size": [5.0], "x": [np.nan]}))
+    assert not dummies[0].isnull().any().any() and not dummies[1].isnull().any().any()
+
+
+def test_random_folds_keep_class_shares_and_survive_a_tiny_class():
     y = np.array([0] * 80 + [1] * 20)
-    folds = funcs.make_folds(y, 1)
-    assert [y[folds == fold].sum() for fold in range(5)] == [4] * 5
-    assert len(np.unique(funcs.make_folds(np.array([0] * 50 + [1] * 3), 1))) == 3
-    assert len(np.unique(funcs.make_folds(np.array([0] * 50 + [1]), 1))) == 5
+    assert [y[held].sum() for _, held in funcs.make_splits(y)] == [4] * 5
+    assert len(funcs.make_splits(np.array([0] * 50 + [1] * 3))) == 3
+    assert len(funcs.make_splits(np.array([0] * 50 + [1]))) == 5

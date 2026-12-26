@@ -11,7 +11,7 @@ import seaborn as sns
 # import altair as alt
 
 #sklearn - data, metrics and algos
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import KFold, StratifiedKFold, StratifiedGroupKFold
 
 
 #
@@ -21,6 +21,7 @@ from imblearn.under_sampling import RandomUnderSampler
 import sklearn
 import sklearn.metrics
 
+import re
 from pathlib import Path
  
 
@@ -88,9 +89,41 @@ def encode_target(target):
     return pd.Series(codes, index=target.index), classes
 
 
-#f1 for the second class if there are two, or the average over all classes
-def f1(y_true, y_pred, n_classes):
-    return sklearn.metrics.f1_score(y_true, y_pred, average="binary" if n_classes == 2 else "macro")
+def _f1(y, probability, guess):
+    #f1 for the second class if there are two, or the average over all classes
+    return sklearn.metrics.f1_score(y, guess, average="binary" if probability.shape[1] == 2 else "macro", zero_division=0)
+
+
+def _accuracy(y, probability, guess):
+    return sklearn.metrics.accuracy_score(y, guess)
+
+
+def _auc(y, probability, guess):
+    n_classes = probability.shape[1]
+    if len(np.unique(y)) < n_classes:
+        return np.nan #a class is missing, so there is nothing to rank against
+    if n_classes == 2:
+        return sklearn.metrics.roc_auc_score(y, probability[:, 1])
+    return sklearn.metrics.roc_auc_score(y, probability, multi_class="ovr", average="macro", labels=range(n_classes))
+
+
+def _log_loss(y, probability, guess):
+    return sklearn.metrics.log_loss(y, probability, labels=range(probability.shape[1]))
+
+
+#on: whether the competition marks the classes or the probabilities you submit
+METRICS = {
+    "F1": {"score": _f1, "on": "classes", "lower_is_better": False},
+    "ACCURACY": {"score": _accuracy, "on": "classes", "lower_is_better": False},
+    "AUC": {"score": _auc, "on": "probabilities", "lower_is_better": False},
+    "LOG LOSS": {"score": _log_loss, "on": "probabilities", "lower_is_better": True},
+}
+
+
+def show_score(metric, value):
+    if np.isnan(value):
+        return "-"
+    return f"{value:.3f}" if metric == "LOG LOSS" else f"{value*100:.1f}"
 
 
 #adapted from kaggle(@arjanso)
@@ -213,6 +246,15 @@ def date_catcher(dataframe):
     return cols
 
 
+#catch columns that look like coordinates, which some competitions ban from the model
+def coordinate_catcher(cols):
+    exact = {"lat", "latitude", "lon", "lng", "longitude", "coord", "coords", "coordinates", "geohash", "easting", "northing"}
+    words = {col: set(re.split(r"[^a-z]+", col.lower())) for col in cols}
+    if any("lat" in found for found in words.values()):
+        exact.add("long") #on its own, "long" is just a word
+    return [col for col in cols if words[col] & exact or col.lower().endswith(("latitude", "longitude"))]
+
+
 def id_catcher(dataframe):
     df_cols = dataframe.columns
     cols = [col if "id" in col.lower() else df_cols[0] for col in df_cols]
@@ -323,23 +365,36 @@ def remove_mono_unique(dataframe, keep=()):
     return dataframe.drop(columns=dropped), dropped
 
 
+SCALER = ["STANDARDSCALER", "MIN-MAX SCALER"]
+
+
 #feature scaling
-def feature_scaling(train, test):
-    SCALER = ["STANDARDSCALER", "MIN-MAX SCALER"]
-    scaler_option = st.selectbox("SCALE DATA USING: ", SCALER)
-    if scaler_option == SCALER[0]:
-        from sklearn.preprocessing import StandardScaler
-        ss = StandardScaler()
-        train_scaled = pd.DataFrame(ss.fit_transform(train), columns=train.columns)
-        test_scaled = pd.DataFrame(ss.transform(test), columns=test.columns)
-    elif scaler_option == SCALER[1]:
-        from sklearn.preprocessing import MinMaxScaler
-        mm = MinMaxScaler()
-        train_scaled = pd.DataFrame(mm.fit_transform(train), columns=train.columns)
-        test_scaled = pd.DataFrame(mm.transform(test), columns=test.columns)
-    else:
-        st.write("NO SCALER METHOD SELECTED")
+def feature_scaling(train, test, scaler_option):
+    from sklearn.preprocessing import MinMaxScaler, StandardScaler
+    scaler = StandardScaler() if scaler_option == SCALER[0] else MinMaxScaler()
+    train_scaled = pd.DataFrame(scaler.fit_transform(train), columns=train.columns)
+    test_scaled = pd.DataFrame(scaler.transform(test), columns=test.columns)
     return train_scaled, test_scaled
+
+
+def prepare(train, test, how="MODE", top=20, scaler_option=SCALER[0]):
+    """Fill, group, encode and scale, learning everything from the train rows only.
+
+    Returns (train, test) twice: with dummies, and with text columns as they are, for CatBoost.
+    """
+    train, test = fill_missing(train.reset_index(drop=True), test.reset_index(drop=True), how)
+    #a column can be empty in these train rows, which leaves nothing to fill it with
+    blank = {col: "missing" if is_text(train[col]) else 0 for col in train.columns}
+    train, test = train.fillna(blank), test.fillna(blank)
+    text = train.copy(), test.copy()
+    for part in text:
+        for col in text_columns(part):
+            part[col] = part[col].astype(str)
+
+    train, test, _ = group_rare(train, test, top)
+    dummies = pd.get_dummies(pd.concat([train, test], axis=0), drop_first=True)
+    dummies = feature_scaling(dummies.iloc[:len(train)], dummies.iloc[len(train):], scaler_option)
+    return dummies, text
 
 
 #gentle settings, as small datasets are easy to overfit
@@ -415,92 +470,207 @@ def class_probabilities(model, seen, X, n_classes):
     return out
 
 
-def make_folds(y, seed, n_folds=5):
-    """Split the rows into folds with equal class shares. Returns the fold number of each row."""
+SPLITS = ["RANDOM", "BY GROUP", "BY DATE"]
+
+
+def make_splits(y, kind="RANDOM", values=None, seed=0, n_folds=5):
+    """Decide which rows train and which are held out. Returns a list of (train rows, held-out rows).
+
+    RANDOM keeps the class shares equal in every fold.
+    BY GROUP never puts rows with the same value on both sides, such as one customer's rows.
+    BY DATE always trains on the past and scores on what came next, so the oldest rows are never scored.
+    """
+    y = np.asarray(y)
+    rows = np.arange(len(y))
+    if kind == "BY DATE":
+        dates = pd.Series(np.asarray(values))
+        order = dates.rank(method="dense").fillna(0) #rows with no date count as the oldest
+        blocks = pd.qcut(order, n_folds + 1, labels=False, duplicates="drop").to_numpy() #one date never spans two blocks
+        found = np.unique(blocks)
+        if len(found) < 3:
+            raise ValueError("TOO FEW DIFFERENT DATES TO SPLIT BY DATE.")
+        return [(rows[blocks < block], rows[blocks == block]) for block in found[1:]]
+
+    if kind == "BY GROUP":
+        groups = pd.Series(np.asarray(values, dtype=object))
+        alone = "no group, row " + groups.index.astype(str).to_series(index=groups.index)
+        groups = groups.where(groups.notnull(), alone).astype(str)
+        if groups.nunique() < 2:
+            raise ValueError("THERE IS ONLY ONE GROUP, SO IT CANNOT BE SPLIT.")
+        splitter = StratifiedGroupKFold(min(n_folds, groups.nunique()), shuffle=True, random_state=seed)
+        splits = list(splitter.split(rows, np.zeros(len(y)) if np.bincount(y).min() < 2 else y, groups))
+        return [(train, held_out) for train, held_out in splits if len(held_out)]
+
     smallest = np.bincount(y).min()
     if smallest >= 2:
         splitter = StratifiedKFold(min(n_folds, smallest), shuffle=True, random_state=seed)
     else:
         splitter = KFold(min(n_folds, len(y)), shuffle=True, random_state=seed)
-    folds = np.zeros(len(y), dtype=int)
-    for number, (_, held_out) in enumerate(splitter.split(np.zeros(len(y)), y)):
-        folds[held_out] = number
-    return folds
+    return list(splitter.split(rows, y))
 
 
-def cross_validate(name, params, X, y, test, folds, seed, n_classes, balance_type="DEFAULT"):
-    """Predict each fold with a model trained on the other folds, then train on every row.
+def suggest_split(ids, dates):
+    """Pick the split that looks like the competition's own. dates maps names to (train, test) values.
 
-    Returns the probabilities for the train rows (each from a model that never saw the row),
-    the probabilities for the test file, and the final model.
+    Returns (kind, column, reason).
     """
+    for col, (train, test) in dates.items():
+        train, test = train.dropna(), test.dropna()
+        if len(train) and len(test) and test.min() >= train.max() and train.nunique() >= 6:
+            return "BY DATE", col, f"every test row comes after the train rows in {col}"
+    if ids is not None and ids.nunique() < len(ids.dropna()):
+        return "BY GROUP", ids.name, f"the same {ids.name} appears on several train rows"
+    return "RANDOM", None, "the rows look independent of each other"
+
+
+def fit_balanced(name, params, X, y, seed, balance_type="DEFAULT"):
+    """Balance the rows given, then fit. Only ever pass rows the model may learn from.
+
+    Returns the model, the classes it saw, and whether the balancing failed.
+    """
+    failed = False
+    if balance_type != "DEFAULT":
+        try:
+            X, y = make_sampler(balance_type, seed).fit_resample(X, y)
+        except ValueError: #ex: a class with too few rows for SMOTE
+            failed = True
+    return (*fit_model(name, params, seed, X, y), failed)
+
+
+def uses_text(name, balance_type):
+    #SMOTE mixes rows, which only works on numbers
+    return name == "CATBOOST" and balance_type != "SMOTE"
+
+
+def cross_validate(name, params, y, repeats, full, n_classes, balance_type="DEFAULT"):
+    """Predict held-out rows with models that never saw them, then train on every row.
+
+    repeats is a list of {"seed", "splits", "data"}, where data holds what prepare() returned for each split.
+    full is what prepare() returned for all train rows and the test file.
+    Returns one set of held-out probabilities per repeat (rows that were never held out stay empty),
+    and the test probabilities averaged over the repeats.
+    """
+    y, form = np.asarray(y), int(uses_text(name, balance_type))
+    held_out, test, failed, model = [], [], False, None
+    for repeat in repeats:
+        out = np.full((len(y), n_classes), np.nan)
+        for (train_rows, held_rows), data in zip(repeat["splits"], repeat["data"]):
+            X, X_held = data[form]
+            fitted, seen, unbalanced = fit_balanced(name, params, X, y[train_rows], repeat["seed"], balance_type)
+            out[held_rows] = class_probabilities(fitted, seen, X_held, n_classes)
+            failed = failed or unbalanced
+        held_out.append(out)
+        X, X_test = full[form]
+        fitted, seen, unbalanced = fit_balanced(name, params, X, y, repeat["seed"], balance_type)
+        test.append(class_probabilities(fitted, seen, X_test, n_classes))
+        failed = failed or unbalanced
+        model = model or fitted
+    return {"held_out": held_out, "test": np.mean(test, axis=0), "model": model, "unbalanced": failed}
+
+
+def baseline(y, repeats, n_test, n_classes):
+    """A model that ignores every column and answers with the class shares. A real model must beat it."""
     y = np.asarray(y)
-    unbalanced = False
-
-    def fit(rows):
-        nonlocal unbalanced
-        X_fit, y_fit = X[rows], y[rows]
-        #balance only the rows we train on; the held-out rows must stay real
-        if balance_type != "DEFAULT":
-            try:
-                X_fit, y_fit = make_sampler(balance_type, seed).fit_resample(X_fit, y_fit)
-            except ValueError: #ex: a class with too few rows for SMOTE
-                unbalanced = True
-        return fit_model(name, params, seed, X_fit, y_fit)
-
-    held_out = np.zeros((len(y), n_classes))
-    for fold in np.unique(folds):
-        rows = folds == fold
-        held_out[rows] = class_probabilities(*fit(~rows), X[rows], n_classes)
-    model, seen = fit(np.ones(len(y), dtype=bool))
-    return {"held_out": held_out, "test": class_probabilities(model, seen, test, n_classes), "model": model, "unbalanced": unbalanced}
+    held_out = []
+    for repeat in repeats:
+        out = np.full((len(y), n_classes), np.nan)
+        for train_rows, held_rows in repeat["splits"]:
+            out[held_rows] = np.bincount(y[train_rows], minlength=n_classes) / len(train_rows)
+        held_out.append(out)
+    shares = np.bincount(y, minlength=n_classes) / len(y)
+    return {"held_out": held_out, "test": np.tile(shares, (n_test, 1)), "unbalanced": False}
 
 
 def blend(runs):
     """Average the probabilities of several cross validated models."""
     return {
-        "held_out": np.mean([run["held_out"] for run in runs], axis=0),
+        "held_out": [np.mean(parts, axis=0) for parts in zip(*[run["held_out"] for run in runs])],
         "test": np.mean([run["test"] for run in runs], axis=0),
         "unbalanced": any(run["unbalanced"] for run in runs),
     }
 
 
-def best_cutoff(y_true, probability):
-    """The probability above which calling a row class 1 gives the best F1."""
+def best_cutoff(y_true, probability, metric="F1"):
+    """The probability above which calling a row class 1 gives the best score."""
     cutoffs = np.unique(np.quantile(probability, np.linspace(0.01, 0.99, 99)))
-    scores = [sklearn.metrics.f1_score(y_true, probability >= cutoff) for cutoff in cutoffs]
+    cutoffs = np.append(cutoffs, 1.01) #calling no row class 1 can be best, for accuracy on rare classes
+    both = np.column_stack([1 - probability, probability])
+    scores = [METRICS[metric]["score"](y_true, both, (probability >= cutoff).astype(int)) for cutoff in cutoffs]
     return float(cutoffs[int(np.argmax(scores))])
 
 
-def score_run(run, y, folds, classes, tune_cutoff=False):
-    """Turn probabilities into classes and score them on the held-out rows.
+def call_classes(probability, y, splits, metric, tune_cutoff):
+    """Turn held-out probabilities into classes. A tuned cutoff is picked on the other folds, so the score is fair."""
+    guess = np.nan_to_num(probability).argmax(axis=1)
+    if tune_cutoff and len(splits) > 1:
+        for number, (_, held_rows) in enumerate(splits):
+            others = np.concatenate([rows for other, (_, rows) in enumerate(splits) if other != number])
+            guess[held_rows] = probability[held_rows, 1] >= best_cutoff(y[others], probability[others, 1], metric)
+    return guess
 
-    With two classes and tune_cutoff, each fold is scored with a cutoff picked on the
-    other folds, so the score is fair. The test file gets the cutoff picked on every row.
+
+def score_run(run, y, repeats, classes, metric="F1", tune_cutoff=False):
+    """Score the held-out rows with the metric, and turn the test probabilities into a submission.
+
+    The final model averages over the repeats, so the score is for the averaged probabilities too.
     """
-    y = np.asarray(y)
-    held_out, test = run["held_out"], run["test"]
-    guess, predicted, cutoff = held_out.argmax(axis=1), test.argmax(axis=1), None
-    if tune_cutoff and len(classes) == 2:
-        for fold in np.unique(folds):
-            rows = folds == fold
-            guess[rows] = held_out[rows, 1] >= best_cutoff(y[~rows], held_out[~rows, 1])
-        cutoff = best_cutoff(y, held_out[:, 1])
-        predicted = (test[:, 1] >= cutoff).astype(int)
+    y, score = np.asarray(y), METRICS[metric]["score"]
+    tune_cutoff = tune_cutoff and len(classes) == 2 and METRICS[metric]["on"] == "classes"
 
-    by_fold = [f1(y[folds == fold], guess[folds == fold], len(classes)) for fold in np.unique(folds)]
+    #one score per fold and repeat, to see how much the score moves
+    by_fold = []
+    for repeat, probability in zip(repeats, run["held_out"]):
+        guess = call_classes(probability, y, repeat["splits"], metric, tune_cutoff)
+        by_fold += [score(y[rows], probability[rows], guess[rows]) for _, rows in repeat["splits"]]
+
+    probability = np.mean(run["held_out"], axis=0)
+    rows = np.flatnonzero(~np.isnan(probability[:, 0]))
+    guess = call_classes(probability, y, repeats[0]["splits"], metric, tune_cutoff)[rows]
+    cutoff = best_cutoff(y[rows], probability[rows, 1], metric) if tune_cutoff else None
+    predicted = (run["test"][:, 1] >= cutoff).astype(int) if tune_cutoff else run["test"].argmax(axis=1)
     return {
-        "truth": y,
+        "rows": rows,
+        "truth": y[rows],
         "guess": guess,
         "cutoff": cutoff,
         "predictions": classes[predicted], #back to the original labels
-        "accuracy": sklearn.metrics.accuracy_score(y, guess),
-        "f1": f1(y, guess, len(classes)),
-        "f1_by_fold": by_fold,
-        "report": sklearn.metrics.classification_report(y, guess, labels=range(len(classes)),\
+        "probabilities": run["test"],
+        "score": score(y[rows], probability[rows], guess),
+        "by_fold": np.array(by_fold),
+        "report": sklearn.metrics.classification_report(y[rows], guess, labels=range(len(classes)),\
             target_names=[str(label) for label in classes], zero_division=0),
         "unbalanced": run["unbalanced"],
     }
+
+
+def give_or_take(by_fold, repeats):
+    """The usual error of an average over folds, widened because folds share training rows (Nadeau and Bengio)."""
+    by_fold = by_fold[~np.isnan(by_fold)]
+    if len(by_fold) < 2:
+        return np.nan
+    overlap = np.mean([len(held) / len(train) for repeat in repeats for train, held in repeat["splits"]])
+    return float(by_fold.std(ddof=1) * np.sqrt(1 / len(by_fold) + overlap))
+
+
+def clearly_different(one, other, repeats):
+    """Whether two models differ by more than twice the error of their gap, on the same folds."""
+    gap = one["by_fold"] - other["by_fold"]
+    if np.isnan(gap).all():
+        return False
+    return bool(abs(np.nanmean(gap)) > 2 * give_or_take(gap, repeats))
+
+
+def make_submission(ids, target, result, metric, classes):
+    """The file to submit: classes, or probabilities if that is what the metric marks."""
+    out = ids.copy()
+    if METRICS[metric]["on"] == "classes":
+        out[target] = result["predictions"]
+    elif len(classes) == 2:
+        out[target] = result["probabilities"][:, 1]
+    else:
+        for code, label in enumerate(classes):
+            out[f"{target}_{label}"] = result["probabilities"][:, code]
+    return out
 
 
 def column_importance(model, X, sources, seed, max_rows=500):
@@ -556,8 +726,12 @@ def biggest_gap(table):
 
 
 #put the ID and target back next to the cleaned features
-def with_id_and_target(features, id_name=None, ids=None, target_name=None, labels=None):
+def with_id_and_target(features, id_name=None, ids=None, target_name=None, labels=None, extra=None):
+    """extra holds columns that are kept for the download but are not used by any model."""
     out = features.reset_index(drop=True)
+    if extra is not None:
+        for col in extra.columns:
+            out[col] = extra[col].to_numpy()
     if ids is not None:
         out.insert(0, id_name, np.asarray(ids))
     if labels is not None:
